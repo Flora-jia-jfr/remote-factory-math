@@ -145,3 +145,104 @@ def obsidian_vault(tmp_path: Path) -> Path:
     vault = tmp_path / "vault"
     vault.mkdir()
     return vault
+
+
+@pytest.fixture(scope="session")
+def lean_project() -> Path:
+    """A provisioned Lean project for @pytest.mark.slow tests.
+
+    NOT under tmp_path. A mathlib checkout is ~7.6 GB across ~140k files and
+    there is no shared mathlib cache on disk — the bytes live inside each
+    project's own `.lake`. Provisioning into a per-session temp directory
+    would re-download 6.5 GB every time the slow tests run.
+
+    So the project lives at a stable path keyed by the pinned mathlib
+    revision: provisioned once, reused forever, and automatically distinct
+    when MATHLIB_REV changes. Set FACTORY_LEAN_TEST_ROOT to point CI or a
+    developer at a prebuilt one.
+
+    The default location is under `tempfile.gettempdir()`, which is right when
+    TMPDIR points at real disk with room to spare, and wrong in two common
+    cases: a tmpfs `/tmp` (7.6 GB into RAM) and a `/tmp` that gets swept
+    periodically (a silent re-download). Set FACTORY_LEAN_CACHE_DIR to a
+    durable local path on any machine where either is true.
+    """
+    import tempfile
+
+    from factory.lean.setup import MATHLIB_REV, setup_lean_project
+
+    # `os` and `Path` are already imported at the top of conftest.py;
+    # `tempfile` is not, hence the local import above.
+
+    override = os.environ.get("FACTORY_LEAN_TEST_ROOT")
+    if override:
+        root = Path(override).expanduser().resolve()
+        if not (root / "lakefile.toml").is_file():
+            pytest.skip(f"FACTORY_LEAN_TEST_ROOT={root} is not a Lake project")
+        _install_lean_fixtures(root)
+        return root
+
+    base = Path(
+        os.environ.get("FACTORY_LEAN_CACHE_DIR")
+        or Path(tempfile.gettempdir()) / "factory-lean-test"
+    ) / MATHLIB_REV[:12]
+
+    lean_root = base / "lean"
+    if not (lean_root / ".lake" / "packages" / "mathlib").is_dir():
+        base.mkdir(parents=True, exist_ok=True)
+        lean_root = setup_lean_project(base, run_cache=True)
+
+    _install_lean_fixtures(lean_root)
+    return lean_root
+
+
+def _install_lean_fixtures(lean_root: Path) -> None:
+    """Copy tests/lean/fixtures/*.lean into the project's module tree.
+
+    Lean module names match file paths exactly, so `foo.lean` installed at
+    `<root>/FactoryMath/Fixtures/foo.lean` is the module
+    `FactoryMath.Fixtures.foo` — which is what tests import it as.
+
+    Copied unconditionally, including into a reused cached project: the
+    mathlib tree is what is expensive to rebuild, the fixtures are six small
+    files, and a stale copy of a fixture the tests have since edited is a
+    debugging trap nobody enjoys.
+
+    They must also be BUILT. `verify_declaration`'s harness does
+    `import <module>`, which resolves against `.olean` files, and Lake's
+    default `lean_lib` glob builds only the root module plus whatever it
+    transitively imports. So each fixture is added to the root module's import
+    list and `lake build` is run. With mathlib already cached this is seconds.
+
+    The resulting project reports sorry warnings on every build. That is
+    correct: its purpose is to hold proofs that must be rejected.
+    """
+    import shutil
+    import subprocess
+
+    src = Path(__file__).parent / "lean" / "fixtures"
+    if not src.is_dir():
+        return
+
+    dest = lean_root / "FactoryMath" / "Fixtures"
+    dest.mkdir(parents=True, exist_ok=True)
+    stems: list[str] = []
+    for lean_file in sorted(src.glob("*.lean")):
+        shutil.copy2(lean_file, dest / lean_file.name)
+        stems.append(lean_file.stem)
+
+    index = lean_root / "FactoryMath.lean"
+    existing = index.read_text() if index.exists() else ""
+    missing = [
+        f"import FactoryMath.Fixtures.{stem}"
+        for stem in stems
+        if f"import FactoryMath.Fixtures.{stem}" not in existing
+    ]
+    if missing:
+        index.write_text(existing.rstrip("\n") + "\n" + "\n".join(missing) + "\n")
+
+    proc = subprocess.run(
+        ["lake", "build"], cwd=lean_root, capture_output=True, text=True, timeout=1800
+    )
+    if proc.returncode != 0:
+        pytest.skip(f"lake build failed in the test project: {proc.stderr.strip()[:400]}")
