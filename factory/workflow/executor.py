@@ -825,6 +825,12 @@ class WorkflowExecutor:
         except (json.JSONDecodeError, OSError):
             log.warning("mcp_config.unreadable", path=str(path))
             return {}
+        # `[]`, `42` and `"x"` are all valid JSON and none of them has `.get`.
+        # Without this guard they raise AttributeError from OUTSIDE the try,
+        # which is the one outcome this function's docstring rules out.
+        if not isinstance(data, dict):
+            log.warning("mcp_config.not_an_object", path=str(path), kind=type(data).__name__)
+            return {}
         servers = data.get("mcpServers", {})
         return servers if isinstance(servers, dict) else {}
 

@@ -35,6 +35,22 @@ class TestLoadMcpServers:
         ex = WorkflowExecutor(_wf([]), tmp_project)
         assert ex._load_mcp_servers() == {}
 
+    @pytest.mark.parametrize("body", ["[]", "42", '"x"', "null", "true"])
+    def test_valid_but_non_object_json_yields_empty(
+        self, tmp_project: Path, body: str
+    ) -> None:
+        """These parse fine and then have no `.get`.
+
+        The AttributeError landed OUTSIDE the try/except, so it propagated out
+        of a function whose docstring promises absent-or-malformed degrades to
+        "no MCP tools". `isinstance` on `servers` guards the wrong variable.
+        """
+        path = tmp_project / ".factory" / "mcp.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+        ex = WorkflowExecutor(_wf([]), tmp_project)
+        assert ex._load_mcp_servers() == {}
+
     def test_reads_mcp_servers_key(self, tmp_project: Path) -> None:
         path = tmp_project / ".factory" / "mcp.json"
         path.parent.mkdir(parents=True, exist_ok=True)
