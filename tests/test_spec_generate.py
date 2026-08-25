@@ -91,8 +91,9 @@ class TestRegistryIncludesSpec:
         assert "spec-generate" in all_wf
 
     def test_register_all_count(self) -> None:
+        # 35 built-in workflows + the contributed `math-prove` pipeline.
         all_wf = register_all()
-        assert len(all_wf) == 35
+        assert len(all_wf) == 36
 
     def test_all_workflows_validate(self) -> None:
         all_wf = register_all()

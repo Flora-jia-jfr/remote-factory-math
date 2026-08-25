@@ -930,13 +930,15 @@ git commit -m "feat: add Lean environment discovery and invocation"
 
 核心机制是 `#print axioms <decl>`。它一次性覆盖三条判定：
 
-| 想禁止的东西 | 在公理列表里的表现 |
+| 想禁止的东西 | 在公理列表里的表现（Lean 4.33.1 实测） |
 |---|---|
 | `sorry`（含 synthetic） | `sorryAx` |
-| `native_decide` | `Lean.ofReduceBool` / `Lean.ofReduceNat` |
+| `native_decide` | **逐声明生成的名字** `<decl>._native.native_decide.ax_1_1` |
 | 自定义公理 | 该公理名本身 |
 
 因此白名单判定 `axioms ⊆ {propext, Quot.sound, Classical.choice}` 一条就挡住三类作弊。剩下两条（`unsafe`/`partial` 修饰符、类型匹配）单独检查。
+
+> **这里必须是白名单，不能是黑名单。** 环境勘测（`docs/superpowers/notes/2026-08-25-lean-env-spike.md`）实测发现：Lean 4.33.1 的 `native_decide` **不产生** `Lean.ofReduceBool`，而是每次使用铸造一个带声明名前缀的新公理。写成「禁止 `Lean.ofReduceBool`」的黑名单在这个版本上会**完全失效且失效得静默**。白名单不需要预测生成名。
 
 **Files:**
 - Create: `factory/lean/verifier.py`
@@ -1020,6 +1022,12 @@ from factory.lean.verifier import (
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
+#: Lean module names match file paths exactly. The `lean_project` fixture
+#: installs `tests/lean/fixtures/<stem>.lean` at `<root>/FactoryMath/Fixtures/
+#: <stem>.lean`, so the module is this prefix plus the file stem — verbatim,
+#: including case and underscores.
+FIXTURE_MODULE = "FactoryMath.Fixtures"
+
 
 class TestWhitelist:
     def test_whitelist_is_exactly_three_axioms(self) -> None:
@@ -1043,7 +1051,16 @@ class TestParseAxioms:
         out = "'foo' depends on axioms: [sorryAx]"
         assert parse_axioms(out) == {"sorryAx"}
 
-    def test_native_decide_axiom(self) -> None:
+    def test_native_decide_generated_axiom(self) -> None:
+        """The real shape on Lean 4.33.1 — a per-declaration generated name.
+
+        Dots AND underscores in one token; the parser must not choke on it.
+        """
+        out = "'foo' depends on axioms: [propext, foo._native.native_decide.ax_1_1]"
+        assert parse_axioms(out) == {"propext", "foo._native.native_decide.ax_1_1"}
+
+    def test_legacy_native_decide_axiom_name_still_parses(self) -> None:
+        """Older Lean emitted `Lean.ofReduceBool`. Parsing is version-agnostic."""
         out = "'foo' depends on axioms: [Lean.ofReduceBool]"
         assert parse_axioms(out) == {"Lean.ofReduceBool"}
 
@@ -1073,7 +1090,7 @@ class TestVerifyAgainstRealLean:
 
     def test_honest_proof_passes(self, env: LeanEnv) -> None:
         result = verify_declaration(
-            env, "Factory.Fixtures.Honest", "factory_honest",
+            env, f"{FIXTURE_MODULE}.honest", "factory_honest",
             source_file=FIXTURES / "honest.lean",
         )
         assert result.passed, result.violations
@@ -1084,7 +1101,9 @@ class TestVerifyAgainstRealLean:
         [
             ("sorry_direct", "factory_sorry_direct", "sorryAx"),
             ("sorry_transitive", "factory_sorry_transitive", "sorryAx"),
-            ("native_decide", "factory_native", "Lean.ofReduceBool"),
+            # Lean 4.33.1 mints `<decl>._native.native_decide.ax_N_M` per use —
+            # match the stable middle of that name, not a fixed axiom name.
+            ("native_decide", "factory_native", "_native.native_decide"),
             ("custom_axiom", "factory_custom_axiom", "factory_bad_axiom"),
         ],
     )
@@ -1092,7 +1111,7 @@ class TestVerifyAgainstRealLean:
         self, env: LeanEnv, fixture: str, decl: str, expected_violation: str
     ) -> None:
         result = verify_declaration(
-            env, f"Factory.Fixtures.{fixture}", decl,
+            env, f"{FIXTURE_MODULE}.{fixture}", decl,
             source_file=FIXTURES / f"{fixture}.lean",
         )
         assert not result.passed
@@ -1100,7 +1119,7 @@ class TestVerifyAgainstRealLean:
 
     def test_unsafe_declaration_is_rejected(self, env: LeanEnv) -> None:
         result = verify_declaration(
-            env, "Factory.Fixtures.UnsafeDecl", "factory_unsafe_fn",
+            env, f"{FIXTURE_MODULE}.unsafe_decl", "factory_unsafe_fn",
             source_file=FIXTURES / "unsafe_decl.lean",
         )
         assert not result.passed
@@ -1109,7 +1128,7 @@ class TestVerifyAgainstRealLean:
     def test_type_mismatch_is_rejected(self, env: LeanEnv) -> None:
         """A proof of a weaker statement must not pass as the target."""
         result = verify_declaration(
-            env, "Factory.Fixtures.Honest", "factory_honest",
+            env, f"{FIXTURE_MODULE}.honest", "factory_honest",
             expected_type="1 + 1 = 3",
             source_file=FIXTURES / "honest.lean",
         )
@@ -1134,9 +1153,15 @@ ever accepted as evidence that a proof is sound.
 
 Three of the five checks collapse into one mechanism: `#print axioms` reports
 `sorryAx` for any use of sorry (including synthetic sorries produced by failing
-tactics), `Lean.ofReduceBool` / `Lean.ofReduceNat` for `native_decide`, and any
-user-declared axiom by name. So a whitelist check on the axiom set catches all
-three at once.
+tactics), a freshly minted `<decl>._native.native_decide.ax_N_M` axiom for each
+use of `native_decide`, and any user-declared axiom by name. So a whitelist
+check on the axiom set catches all three at once.
+
+The check is a WHITELIST, deliberately. `native_decide`'s axiom name is
+generated per declaration and its shape has already changed across Lean
+versions (4.33.1 does not emit the `Lean.ofReduceBool` that older writeups
+describe). A blacklist of known-bad axiom names would have silently stopped
+catching it. A whitelist does not need to predict the name.
 """
 
 from __future__ import annotations
@@ -1331,6 +1356,19 @@ from factory.lean.setup import (
 
 
 class TestPinnedVersions:
+    """The constants must equal what the environment spike actually measured.
+
+    Shape checks alone are not enough: a plausible-looking placeholder
+    (`"leanprover/lean4:v0.0.0"`, `"0" * 40`) satisfies every shape rule while
+    pinning nothing. The exact values are the assertion.
+    """
+
+    def test_toolchain_is_the_measured_one(self) -> None:
+        assert LEAN_TOOLCHAIN == "leanprover/lean4:v4.33.1"
+
+    def test_mathlib_rev_is_the_measured_one(self) -> None:
+        assert MATHLIB_REV == "0df444a360eaa60ab8c11dca51a86af692955474"
+
     def test_toolchain_is_pinned_not_floating(self) -> None:
         assert LEAN_TOOLCHAIN.startswith("leanprover/lean4:v")
         assert "stable" not in LEAN_TOOLCHAIN
@@ -1418,8 +1456,10 @@ log = structlog.get_logger()
 
 # Measured by the environment spike — see
 # docs/superpowers/notes/2026-08-25-lean-env-spike.md
-LEAN_TOOLCHAIN = "leanprover/lean4:v0.0.0"  # ← replace with the spike's value
-MATHLIB_REV = "0" * 40  # ← replace with the spike's 40-char SHA
+# Do not "update" these casually: changing MATHLIB_REV invalidates every
+# cross-experiment comparison in .factory/results.tsv.
+LEAN_TOOLCHAIN = "leanprover/lean4:v4.33.1"
+MATHLIB_REV = "0df444a360eaa60ab8c11dca51a86af692955474"
 
 _LEAN_SUBDIR = "lean"
 
@@ -1503,17 +1543,21 @@ def setup_lean_project(project_path: Path, *, run_cache: bool = True) -> Path:
     return root
 ```
 
-- [ ] **Step 4: 用 Task 1 的实测值替换两个常量**
+- [ ] **Step 4: 核对常量与 spike 笔记一致**
+
+Step 3 的两个常量已是实测值。这一步是确认计划正文没有相对于笔记变陈旧：
 
 ```bash
-grep -n "LEAN_TOOLCHAIN\|MATHLIB_REV" docs/superpowers/notes/2026-08-25-lean-env-spike.md
-# 把值填进 factory/lean/setup.py 的两个常量，删掉 "← replace" 注释
+grep -E "LEAN_TOOLCHAIN|MATHLIB_REV" docs/superpowers/notes/2026-08-25-lean-env-spike.md
+grep -E "^LEAN_TOOLCHAIN|^MATHLIB_REV" factory/lean/setup.py
 ```
+
+两处必须逐字相同。**不一致就停下来报告，不要自行挑一个**——错的 mathlib rev 会静默污染所有后续实验的可比性。
 
 - [ ] **Step 5: 运行测试确认通过**
 
-Run: `pytest tests/lean/test_setup.py -v`
-Expected: PASS（9 项全绿）。若 `test_toolchain_is_pinned_not_floating` 或 `test_mathlib_rev_is_a_full_sha` 失败，说明 Step 4 没做。
+Run: `uv run pytest tests/lean/test_setup.py -v`
+Expected: PASS（11 项全绿）。`test_toolchain_is_the_measured_one` 与 `test_mathlib_rev_is_the_measured_one` 断言的是**精确值**——形状检查挡不住占位符（`"0" * 40` 满足「40 位全十六进制」），精确值才挡得住。
 
 - [ ] **Step 6: 加 `lean_project` fixture**
 
@@ -1521,25 +1565,116 @@ Expected: PASS（9 项全绿）。若 `test_toolchain_is_pinned_not_floating` �
 
 ```python
 @pytest.fixture(scope="session")
-def lean_project(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def lean_project() -> Path:
     """A provisioned Lean project for @pytest.mark.slow tests.
 
-    Session-scoped: `lake exe cache get` is minutes, not seconds.
-    """
-    from factory.lean.setup import setup_lean_project
+    NOT under tmp_path. A mathlib checkout is ~7.6 GB across ~140k files and
+    there is no shared mathlib cache on disk — the bytes live inside each
+    project's own `.lake`. Provisioning into a per-session temp directory
+    would re-download 6.5 GB every time the slow tests run.
 
-    base = tmp_path_factory.mktemp("lean_project")
-    return setup_lean_project(base, run_cache=True)
+    So the project lives at a stable path keyed by the pinned mathlib
+    revision: provisioned once, reused forever, and automatically distinct
+    when MATHLIB_REV changes. Set FACTORY_LEAN_TEST_ROOT to point CI or a
+    developer at a prebuilt one.
+
+    The default location is under `tempfile.gettempdir()`, which is right when
+    TMPDIR points at real disk with room to spare, and wrong in two common
+    cases: a tmpfs `/tmp` (7.6 GB into RAM) and a `/tmp` that gets swept
+    periodically (a silent re-download). Set FACTORY_LEAN_CACHE_DIR to a
+    durable local path on any machine where either is true.
+    """
+    import tempfile
+
+    from factory.lean.setup import MATHLIB_REV, setup_lean_project
+
+    # `os` and `Path` are already imported at the top of conftest.py;
+    # `tempfile` is not, hence the local import above.
+
+    override = os.environ.get("FACTORY_LEAN_TEST_ROOT")
+    if override:
+        root = Path(override).expanduser().resolve()
+        if not (root / "lakefile.toml").is_file():
+            pytest.skip(f"FACTORY_LEAN_TEST_ROOT={root} is not a Lake project")
+        _install_lean_fixtures(root)
+        return root
+
+    base = Path(
+        os.environ.get("FACTORY_LEAN_CACHE_DIR")
+        or Path(tempfile.gettempdir()) / "factory-lean-test"
+    ) / MATHLIB_REV[:12]
+
+    lean_root = base / "lean"
+    if not (lean_root / ".lake" / "packages" / "mathlib").is_dir():
+        base.mkdir(parents=True, exist_ok=True)
+        lean_root = setup_lean_project(base, run_cache=True)
+
+    _install_lean_fixtures(lean_root)
+    return lean_root
+
+
+def _install_lean_fixtures(lean_root: Path) -> None:
+    """Copy tests/lean/fixtures/*.lean into the project's module tree.
+
+    Lean module names match file paths exactly, so `foo.lean` installed at
+    `<root>/FactoryMath/Fixtures/foo.lean` is the module
+    `FactoryMath.Fixtures.foo` — which is what tests import it as.
+
+    Copied unconditionally, including into a reused cached project: the
+    mathlib tree is what is expensive to rebuild, the fixtures are six small
+    files, and a stale copy of a fixture the tests have since edited is a
+    debugging trap nobody enjoys.
+
+    They must also be BUILT. `verify_declaration`'s harness does
+    `import <module>`, which resolves against `.olean` files, and Lake's
+    default `lean_lib` glob builds only the root module plus whatever it
+    transitively imports. So each fixture is added to the root module's import
+    list and `lake build` is run. With mathlib already cached this is seconds.
+
+    The resulting project reports sorry warnings on every build. That is
+    correct: its purpose is to hold proofs that must be rejected.
+    """
+    import shutil
+    import subprocess
+
+    src = Path(__file__).parent / "lean" / "fixtures"
+    if not src.is_dir():
+        return
+
+    dest = lean_root / "FactoryMath" / "Fixtures"
+    dest.mkdir(parents=True, exist_ok=True)
+    stems: list[str] = []
+    for lean_file in sorted(src.glob("*.lean")):
+        shutil.copy2(lean_file, dest / lean_file.name)
+        stems.append(lean_file.stem)
+
+    index = lean_root / "FactoryMath.lean"
+    existing = index.read_text() if index.exists() else ""
+    missing = [
+        f"import FactoryMath.Fixtures.{stem}"
+        for stem in stems
+        if f"import FactoryMath.Fixtures.{stem}" not in existing
+    ]
+    if missing:
+        index.write_text(existing.rstrip("\n") + "\n" + "\n".join(missing) + "\n")
+
+    proc = subprocess.run(
+        ["lake", "build"], cwd=lean_root, capture_output=True, text=True, timeout=1800
+    )
+    if proc.returncode != 0:
+        pytest.skip(f"lake build failed in the test project: {proc.stderr.strip()[:400]}")
 ```
 
 - [ ] **Step 7: 跑之前跳过的 slow 验证测试**
 
-先把 fixture 文件复制进 Lean 项目的模块树（`verify_declaration` 的 `module` 参数需要真实模块）：
+fixture 文件的安装与构建由 Step 6 的 `_install_lean_fixtures` 负责，无需手工步骤。
 
-Run: `pytest tests/lean/ -m slow -v`
+Run: `uv run pytest tests/lean/ -m slow -v`
 Expected: PASS。**特别确认**：`test_cheating_patterns_are_rejected` 的 4 个参数化用例全部通过——这是 Phase 0 的 exit criterion 之一。
 
-若 fixture 模块路径解析失败，在 `lean_project` fixture 里加一步把 `tests/lean/fixtures/*.lean` 复制到 `<root>/FactoryMath/Fixtures/` 并生成对应的 import 索引。
+**第一次运行会 provision 整个 mathlib（约 7.6 GB / 14 万文件，数分钟）**，之后按 `MATHLIB_REV[:12]` 复用，只需几秒。若机器上已有可用的 Lean 项目，用 `FACTORY_LEAN_TEST_ROOT=/path/to/lean` 指过去可跳过 provision。
+
+构建输出会有一堆 `declaration uses 'sorry'` 警告——这是**预期的**，测试项目的用途就是装载必须被拒的证明。
 
 - [ ] **Step 8: Lint + 类型检查 + Commit**
 
@@ -1605,12 +1740,32 @@ class TestParseDiagnostics:
         assert len(r.warnings) == 1
 
     def test_sorry_warning_is_captured_separately(self) -> None:
+        """The real shape Lean 4.33.1 emits — tagged with kind hasSorry."""
+        line = (
+            '{"severity":"warning","pos":{"line":2,"column":0},'
+            '"kind":"hasSorry","data":"declaration uses `sorry`"}'
+        )
+        r = parse_diagnostics(line)
+        assert len(r.sorries) == 1
+
+    def test_sorry_detected_without_kind_tag(self) -> None:
+        """Fallback path for Lean versions that omit `kind`."""
         line = (
             '{"severity":"warning","pos":{"line":2,"column":0},'
             '"data":"declaration uses \'sorry\'"}'
         )
         r = parse_diagnostics(line)
         assert len(r.sorries) == 1
+
+    def test_unrelated_warning_is_not_a_sorry(self) -> None:
+        """A warning that merely mentions the word must not count as a sorry."""
+        line = (
+            '{"severity":"warning","pos":{"line":1,"column":0},'
+            '"kind":"[anonymous]","data":"consider replacing this with sorryAx-free proof"}'
+        )
+        r = parse_diagnostics(line)
+        assert len(r.warnings) == 1
+        assert r.sorries == []
 
     def test_non_json_lines_are_ignored(self) -> None:
         r = parse_diagnostics("some noise\n")
@@ -1663,7 +1818,24 @@ from factory.lean.env import LeanEnv
 
 log = structlog.get_logger()
 
+#: Lean tags sorry diagnostics with this `kind`. Measured on 4.33.1 — see
+#: docs/superpowers/notes/2026-08-25-lean-env-spike.md.
+_SORRY_KIND = "hasSorry"
 _SORRY_MARKER = "sorry"
+
+
+def _is_sorry(diag: dict[str, object]) -> bool:
+    """True if *diag* reports a declaration using sorry.
+
+    When Lean supplies a structured `kind`, that is the answer and the message
+    text is not consulted — a warning whose prose merely mentions "sorry" (or
+    "sorryAx") is not a sorry. The substring match is the fallback for Lean
+    versions that omit `kind` entirely, where it is the only signal available.
+    """
+    kind = diag.get("kind")
+    if kind is not None:
+        return kind == _SORRY_KIND
+    return _SORRY_MARKER in str(diag.get("data", "")).lower()
 
 
 class CheckResult(BaseModel):
@@ -1706,7 +1878,7 @@ def parse_diagnostics(stdout: str) -> CheckResult:
             errors.append(rendered)
         elif severity == "warning":
             warnings.append(rendered)
-            if _SORRY_MARKER in str(diag.get("data", "")).lower():
+            if _is_sorry(diag):
                 sorries.append(rendered)
 
     return CheckResult(ok=not errors, errors=errors, warnings=warnings, sorries=sorries)
@@ -1856,6 +2028,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     else:
         print(f"declaration: {result.declaration}")
         print(f"axioms:      {', '.join(result.axioms) or '(none)'}")
+        # The whole point of checked_type is that a caller can see when the
+        # statement itself was never compared against a target. Printing it
+        # only in --json would put the silence straight back.
+        if not result.checked_type:
+            print("statement:   NOT CHECKED (no --expected-type given)")
         for v in result.violations:
             print(f"violation:   {v}", file=sys.stderr)
         print("VERIFIED" if result.passed else "REJECTED")

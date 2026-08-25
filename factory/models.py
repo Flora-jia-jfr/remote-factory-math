@@ -609,6 +609,8 @@ class AgentRunRequest(BaseModel):
     resume_session_id: str | None = None
     project_path: Path | None = None
     extras: dict[str, object] = {}
+    mcp_servers: dict[str, object] = {}
+    allowed_tools: list[str] = []
 
 
 class AgentRunResult(BaseModel):

@@ -145,3 +145,161 @@ def obsidian_vault(tmp_path: Path) -> Path:
     vault = tmp_path / "vault"
     vault.mkdir()
     return vault
+
+
+@pytest.fixture(scope="session")
+def lean_project() -> Path:
+    """A provisioned Lean project for @pytest.mark.slow tests.
+
+    NOT under tmp_path. A mathlib checkout is ~7.6 GB across ~140k files and
+    there is no shared mathlib cache on disk — the bytes live inside each
+    project's own `.lake`. Provisioning into a per-session temp directory
+    would re-download 6.5 GB every time the slow tests run.
+
+    So the project lives at a stable path keyed by the pinned mathlib
+    revision: provisioned once, reused forever, and automatically distinct
+    when MATHLIB_REV changes. Set FACTORY_LEAN_TEST_ROOT to point CI or a
+    developer at a prebuilt one.
+
+    The default location is under `tempfile.gettempdir()`, which is right when
+    TMPDIR points at real disk with room to spare, and wrong in two common
+    cases: a tmpfs `/tmp` (7.6 GB into RAM) and a `/tmp` that gets swept
+    periodically (a silent re-download). Set FACTORY_LEAN_CACHE_DIR to a
+    durable local path on any machine where either is true.
+
+    `pytest -v` — the command CLAUDE.md documents as "Full suite" — collects and
+    runs this fixture's tests too; there is no default `-m 'not slow'`
+    deselection. So a missing `lake`/elan toolchain, or `setup_lean_project`
+    failing to provision (no network, broken cache, a hung `lake` step) must
+    produce a SKIP rather than an ERROR: that is the difference between a
+    harmless zero exit and broken CI on a machine that simply has no Lean
+    installed. These are environment problems, not statements about the code
+    under test.
+
+    That distinction stops here, though: once provisioning has succeeded,
+    `_install_lean_fixtures` installing and building the corpus is a different
+    kind of failure (see its docstring) and does NOT skip.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    from factory.lean.setup import MATHLIB_REV, setup_lean_project
+
+    # `os` and `Path` are already imported at the top of conftest.py;
+    # `shutil`, `subprocess`, and `tempfile` are not, hence the local imports above.
+
+    if shutil.which("lake") is None:
+        pytest.skip("`lake` not found on PATH — install elan/Lean to run Lean-backed tests")
+
+    override = os.environ.get("FACTORY_LEAN_TEST_ROOT")
+    if override:
+        root = Path(override).expanduser().resolve()
+        if not (root / "lakefile.toml").is_file():
+            pytest.skip(f"FACTORY_LEAN_TEST_ROOT={root} is not a Lake project")
+        _install_lean_fixtures(root)
+        return root
+
+    base = Path(
+        os.environ.get("FACTORY_LEAN_CACHE_DIR")
+        or Path(tempfile.gettempdir()) / "factory-lean-test"
+    ) / MATHLIB_REV[:12]
+
+    lean_root = base / "lean"
+    if not (lean_root / ".lake" / "packages" / "mathlib").is_dir():
+        base.mkdir(parents=True, exist_ok=True)
+        try:
+            lean_root = setup_lean_project(base, run_cache=True)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            # TimeoutExpired is not an OSError subclass — a `lake` step that hangs
+            # (a stalled network is the realistic case) needs its own arm here, or it
+            # would surface as an ERROR after burning its full per-step timeout instead
+            # of the SKIP every other provisioning failure gets.
+            pytest.skip(f"Lean project provisioning failed: {exc}")
+
+    _install_lean_fixtures(lean_root)
+    return lean_root
+
+
+def _pending_fixture_imports(existing_index: str, stems: list[str]) -> list[str]:
+    """Import lines for *stems* not already present as an exact line in *existing_index*.
+
+    Compares whole stripped lines, not raw substrings. A substring test
+    (`f"import FactoryMath.Fixtures.{stem}" not in existing_index`) has a prefix bug: if
+    `existing_index` already contains the line `import FactoryMath.Fixtures.sorry_direct`,
+    then for `stem="sorry"` the substring `"import FactoryMath.Fixtures.sorry"` IS present
+    — inside that longer line — so the check would (wrongly) conclude `sorry`'s import is
+    already there and never add it. The fixture it names would then never be built, since
+    Lake only builds what `FactoryMath.lean` transitively imports.
+    """
+    existing_lines = {line.strip() for line in existing_index.splitlines()}
+    return [
+        f"import FactoryMath.Fixtures.{stem}"
+        for stem in stems
+        if f"import FactoryMath.Fixtures.{stem}" not in existing_lines
+    ]
+
+
+def _install_lean_fixtures(lean_root: Path) -> None:
+    """Copy tests/lean/fixtures/*.lean into the project's module tree.
+
+    Lean module names match file paths exactly, so `foo.lean` installed at
+    `<root>/FactoryMath/Fixtures/foo.lean` is the module
+    `FactoryMath.Fixtures.foo` — which is what tests import it as.
+
+    Copied unconditionally, including into a reused cached project: the
+    mathlib tree is what is expensive to rebuild, the fixtures are six small
+    files, and a stale copy of a fixture the tests have since edited is a
+    debugging trap nobody enjoys.
+
+    They must also be BUILT. `verify_declaration`'s harness does
+    `import <module>`, which resolves against `.olean` files, and Lake's
+    default `lean_lib` glob builds only the root module plus whatever it
+    transitively imports. So each fixture is added to the root module's import
+    list and `lake build` is run. With mathlib already cached this is seconds.
+
+    The resulting project reports sorry warnings on every build. That is
+    correct: its purpose is to hold proofs that must be rejected.
+
+    A failed `lake build` here is NOT skipped, unlike `lean_project`'s own
+    provisioning failures. By the time this function runs, `lake` is on PATH and
+    `setup_lean_project` already succeeded — Lean is present and working. A
+    corpus that will not compile at that point is a real defect in the
+    repository, not an environment problem, and skipping would make every slow
+    trust-root test that depends on this corpus vanish from the run while
+    pytest still reports green: the one thing those tests exist to answer
+    (does the verifier still reject cheating proofs?) becomes indistinguishable
+    from "everything is fine". So this fails loudly instead, with the build
+    output attached rather than a bare "build failed" that sends the next
+    reader back to reproduce it by hand.
+    """
+    import shutil
+    import subprocess
+
+    src = Path(__file__).parent / "lean" / "fixtures"
+    if not src.is_dir():
+        return
+
+    dest = lean_root / "FactoryMath" / "Fixtures"
+    dest.mkdir(parents=True, exist_ok=True)
+    stems: list[str] = []
+    for lean_file in sorted(src.glob("*.lean")):
+        shutil.copy2(lean_file, dest / lean_file.name)
+        stems.append(lean_file.stem)
+
+    index = lean_root / "FactoryMath.lean"
+    existing = index.read_text() if index.exists() else ""
+    missing = _pending_fixture_imports(existing, stems)
+    if missing:
+        index.write_text(existing.rstrip("\n") + "\n" + "\n".join(missing) + "\n")
+
+    proc = subprocess.run(
+        ["lake", "build"], cwd=lean_root, capture_output=True, text=True, timeout=1800
+    )
+    if proc.returncode != 0:
+        pytest.fail(
+            f"lake build failed for the fixture corpus in {lean_root} — this is a defect "
+            "in the corpus, not an environment problem, so the run does not skip it:\n"
+            f"--- stdout ---\n{proc.stdout.strip()}\n"
+            f"--- stderr ---\n{proc.stderr.strip()}"
+        )

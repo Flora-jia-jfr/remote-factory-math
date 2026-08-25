@@ -106,6 +106,7 @@ class ClaudeRunner:
         prompt_file.write(request.prompt)
         prompt_file.close()
         prompt_path = Path(prompt_file.name)
+        temp_files: list[Path] = [prompt_path]
 
         cmd = [
             "claude",
@@ -122,6 +123,25 @@ class ClaudeRunner:
         settings_file = request.extras.get("settings_file")
         if settings_file:
             cmd.extend(["--settings", str(settings_file)])
+        if request.mcp_servers:
+            mcp_file = tempfile.NamedTemporaryFile(
+                mode="w",
+                suffix=".json",
+                prefix="factory-mcp-",
+                delete=False,
+            )
+            json.dump({"mcpServers": request.mcp_servers}, mcp_file)
+            mcp_file.close()
+            mcp_path = Path(mcp_file.name)
+            temp_files.append(mcp_path)
+            # --strict-mcp-config: only the servers this node asked for are
+            # visible. Without it the user's global MCP config leaks in and the
+            # workflow graph stops being an honest description of the agent's
+            # capabilities.
+            cmd.extend(["--mcp-config", str(mcp_path), "--strict-mcp-config"])
+
+        if request.allowed_tools:
+            cmd.extend(["--allowedTools", *request.allowed_tools])
         if request.skip_permissions:
             cmd.append("--dangerously-skip-permissions")
         if request.model:
@@ -139,7 +159,7 @@ class ClaudeRunner:
         if request.cwd:
             env["PROJECT_PATH"] = str(Path(request.cwd).resolve())
 
-        return cmd, env, [prompt_path]
+        return cmd, env, temp_files
 
     async def headless(self, request: AgentRunRequest) -> AgentRunResult:
         """Run a headless Claude Code invocation."""

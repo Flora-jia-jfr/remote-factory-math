@@ -811,6 +811,29 @@ class WorkflowExecutor:
         cmd = node.command.replace("{project_path}", shlex.quote(str(self.project_path)))
         return await self._run_shell(cmd)
 
+    def _load_mcp_servers(self) -> dict[str, Any]:
+        """Read the project's MCP server table from .factory/mcp.json.
+
+        Absent or malformed is not an error: a project that has not provisioned
+        MCP simply gives its agents no MCP tools.
+        """
+        path = self.project_path / ".factory" / "mcp.json"
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError):
+            log.warning("mcp_config.unreadable", path=str(path))
+            return {}
+        # `[]`, `42` and `"x"` are all valid JSON and none of them has `.get`.
+        # Without this guard they raise AttributeError from OUTSIDE the try,
+        # which is the one outcome this function's docstring rules out.
+        if not isinstance(data, dict):
+            log.warning("mcp_config.not_an_object", path=str(path), kind=type(data).__name__)
+            return {}
+        servers = data.get("mcpServers", {})
+        return servers if isinstance(servers, dict) else {}
+
     async def _run_agent(self, node: AgentNode) -> str:
         """Invoke an agent via factory/agents/runner.py."""
         from factory.agents.runner import invoke_agent
@@ -834,12 +857,17 @@ class WorkflowExecutor:
             if pool_entry:
                 timeout = pool_entry.timeout
 
+        from factory.mcp_config import select_servers
+
+        available = self._load_mcp_servers()
         stdout, code = await invoke_agent(
             node.role.value,  # type: ignore[arg-type]
             task,
             self.project_path,
             model=model or None,
             timeout=float(timeout) if timeout is not None else 600.0,
+            mcp_servers=select_servers(node.tools, available),
+            allowed_tools=list(node.tools),
         )
 
         if code != 0:

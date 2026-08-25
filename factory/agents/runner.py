@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+from typing import Any
 
 from factory.ace.injector import inject_playbook, load_playbook
 from factory.runners import get_runner
@@ -257,6 +258,8 @@ async def invoke_agent(
     workflow_mode: str | None = None,
     settings_file: str | None = None,
     prompt_override: str | None = None,
+    mcp_servers: dict[str, Any] | None = None,
+    allowed_tools: list[str] | None = None,
 ) -> tuple[str, int]:
     """Invoke a Claude Code agent with the resolved prompt + task.
 
@@ -317,6 +320,8 @@ async def invoke_agent(
             "background": background,
             **({"settings_file": settings_file} if settings_file else {}),
         },
+        mcp_servers=mcp_servers or {},
+        allowed_tools=allowed_tools or [],
     )
 
     old_parent_span = os.environ.get("FACTORY_PARENT_SPAN_ID")

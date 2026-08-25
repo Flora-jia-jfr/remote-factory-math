@@ -4173,6 +4173,9 @@ def _get_builtin_registry() -> dict[str, Any]:
         "outer-loop": lambda: __import__(
             "factory.workflow.contributed.outer_loop", fromlist=["workflow"]
         ).workflow(),
+        "math-prove": lambda: __import__(
+            "factory.workflow.contributed.math_prove", fromlist=["workflow"]
+        ).workflow(),
     }
     return _BUILTIN_REGISTRY
 

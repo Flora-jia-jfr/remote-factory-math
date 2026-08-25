@@ -24,6 +24,10 @@ class AgentRole(str, Enum):
     CEO = "ceo"
     ARCHIVIST = "archivist"
     REFINER = "refiner"
+    LIBRARIAN = "librarian"
+    ARCHITECT = "architect"
+    PROVER = "prover"
+    AUDITOR = "auditor"
 
 
 class AgentConfig(BaseModel):
@@ -49,6 +53,10 @@ DEFAULT_AGENT_POOL: dict[str, AgentConfig] = {
     "ceo": AgentConfig(role=AgentRole.CEO, model="opus", timeout=3600),
     "archivist": AgentConfig(role=AgentRole.ARCHIVIST, model="haiku", timeout=300),
     "refiner": AgentConfig(role=AgentRole.REFINER, model="opus", timeout=600),
+    "librarian": AgentConfig(role=AgentRole.LIBRARIAN, model="sonnet", timeout=600),
+    "architect": AgentConfig(role=AgentRole.ARCHITECT, model="opus", timeout=1200),
+    "prover": AgentConfig(role=AgentRole.PROVER, model="opus", timeout=1800),
+    "auditor": AgentConfig(role=AgentRole.AUDITOR, model="opus", timeout=900),
 }
 
 

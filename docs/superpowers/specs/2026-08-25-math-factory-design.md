@@ -154,7 +154,9 @@ fork 目前是 upstream 的字节级复制品，零数学代码。勘查发现�
 
 1. 声明本身及其传递依赖中**不含 `sorry`**（含 synthetic sorry）
 2. `#print axioms <decl>` 的结果 ⊆ `{propext, Quot.sound, Classical.choice}`
-3. 未使用 `native_decide`（它经 `Lean.ofReduceBool` 把 TCB 从内核扩张到整个编译器；已知 codegen bug 实际产生过 `False` 的证明）
+3. 未使用 `native_decide`（它把 TCB 从内核扩张到整个编译器；已知 codegen bug 实际产生过 `False` 的证明）
+
+   > **实测修正（2026-08-25）**：早期资料称 `native_decide` 会以公理 `Lean.ofReduceBool` 出现。**Lean 4.33.1 上并非如此** —— 它每次使用铸造一个逐声明生成的公理 `<decl>._native.native_decide.ax_N_M`。这正是第 2 条必须是**白名单**而非黑名单的原因：白名单不需要预测生成名，黑名单会随 Lean 版本静默失效。详见 `docs/superpowers/notes/2026-08-25-lean-env-spike.md`。
 4. 声明未标记 `unsafe` / `partial` / `@[implemented_by]`
 5. 声明的**类型与目标陈述逐字匹配**（防止证明了一个更弱的、被偷偷改写过的命题）
 

@@ -124,6 +124,12 @@ _COMMAND_GROUPS: list[tuple[str, list[str]]] = [
         [
             "leakage-check",
             "validate-research",
+            # `lean verify` is the Lean trust root — the deterministic check
+            # that a claimed proof is a real one. That is the same job
+            # `leakage-check` and `validate-research` do for experiment
+            # results, which is why it sits here rather than under Project
+            # Setup (where only the `lean setup` subcommand would fit).
+            "lean",
             "checkpoint",
             "resume",
             "notify",
@@ -257,6 +263,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_archive_parsers(sub)
     add_self_evolution_parsers(sub)
     add_configuration_parsers(sub)
+
+    from factory.cli.lean import add_lean_parser
+
+    add_lean_parser(sub)
+
     add_validation_recovery_parsers(sub)
     add_entry_point_parsers(sub)
 
@@ -440,6 +451,7 @@ def main(argv: list[str] | None = None) -> int:
             "factory.cli.outer_loop", fromlist=["cmd_outer_loop"]
         ).cmd_outer_loop(a),
         "mempalace": _cli.cmd_mempalace,
+        "lean": _cli.cmd_lean,
         "graph": lambda a: {
             "extract": _cli.cmd_graph_extract,
             "update": _cli.cmd_graph_update,
