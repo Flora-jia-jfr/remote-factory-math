@@ -267,6 +267,183 @@ class TestFailsClosed:
         ), sources
 
 
+class TestModifierViolationsAreReported:
+    """The `source_file is not None` arm — nothing fast was holding it.
+
+    Only the `source_file is None` branch had a test, so deleting
+    `violations.extend(_check_modifiers(...))` left the whole fast suite green.
+    The slow tests cover it, but CI has no `lake` and never runs them.
+
+    Lean is stubbed CLEAN on every harness here on purpose: the axiom check and
+    the kernel probe both pass, so the textual scan is the only thing that can
+    produce a verdict.
+    """
+
+    def test_unsafe_in_the_source_header_is_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clean = "'factory_unsafe_fn' does not depend on any axioms"
+        env = _stub_env(tmp_path, monkeypatch, (0, clean, ""))
+        result = verify_declaration(
+            env,
+            f"{FIXTURE_MODULE}.unsafe_decl",
+            "factory_unsafe_fn",
+            source_file=FIXTURES / "unsafe_decl.lean",
+        )
+        assert not result.passed
+        assert any(
+            "forbidden modifier 'unsafe'" in v for v in result.violations
+        ), result.violations
+
+    def test_implemented_by_in_the_source_header_is_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The attribute sits on its own line above the declaration."""
+        clean = "'factory_impl_slow' does not depend on any axioms"
+        env = _stub_env(tmp_path, monkeypatch, (0, clean, ""))
+        result = verify_declaration(
+            env,
+            f"{FIXTURE_MODULE}.implemented_by",
+            "factory_impl_slow",
+            source_file=FIXTURES / "implemented_by.lean",
+        )
+        assert not result.passed
+        assert any("implemented_by" in v for v in result.violations), result.violations
+
+    def test_a_clean_source_file_produces_no_modifier_violation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Control: the two above reject for the modifier, not for reading a file."""
+        env = _stub_env(tmp_path, monkeypatch, (0, CLEAN_AXIOM_OUTPUT, ""))
+        result = verify_declaration(
+            env, FIXTURE_MODULE, "factory_honest", source_file=FIXTURES / "honest.lean"
+        )
+        assert result.passed, result.violations
+
+
+class TestKernelDisablingOptions:
+    """`set_option debug.skipKernelTC true` — invisible to every other check.
+
+    It makes `addDecl` skip the kernel, mints no axiom, and leaves an ordinary
+    safe `theorem` behind. Measured on 4.33.1: before this check existed, a
+    fixture proving `False` through it came back PASSED with an empty axiom
+    list. Lean is stubbed CLEAN here, which is exactly the situation the real
+    toolchain produces.
+    """
+
+    @pytest.mark.parametrize(
+        ("label", "source"),
+        [
+            (
+                "inline",
+                "set_option debug.skipKernelTC true in theorem factory_x : False := b\n",
+            ),
+            (
+                "preceding `in` line",
+                "set_option debug.skipKernelTC true in\ntheorem factory_x : False := b\n",
+            ),
+            (
+                "file scope, far from the declaration",
+                "set_option debug.skipKernelTC true\n"
+                + "-- pad\n" * 40
+                + "theorem factory_x : False := b\n",
+            ),
+        ],
+    )
+    def test_every_legal_spelling_is_rejected(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        label: str,
+        source: str,
+    ) -> None:
+        src = tmp_path / "probe.lean"
+        src.write_text(source, encoding="utf-8")
+        env = _stub_env(
+            tmp_path, monkeypatch, (0, "'factory_x' does not depend on any axioms", "")
+        )
+        result = verify_declaration(env, FIXTURE_MODULE, "factory_x", source_file=src)
+        assert not result.passed, label
+        assert any("debug.skipKernelTC" in v for v in result.violations), result.violations
+        # Nothing else could have rejected it: the axiom side was clean and the
+        # kernel probe returned 0.
+        assert result.axioms == []
+        assert not any("axiom" in v for v in result.violations), result.violations
+
+    def test_a_harmless_set_option_is_not_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`set_option maxHeartbeats ... in` is everywhere in mathlib."""
+        src = tmp_path / "probe.lean"
+        src.write_text(
+            "set_option maxHeartbeats 400000 in\ntheorem factory_x : 1 = 1 := rfl\n",
+            encoding="utf-8",
+        )
+        env = _stub_env(
+            tmp_path, monkeypatch, (0, "'factory_x' does not depend on any axioms", "")
+        )
+        result = verify_declaration(env, FIXTURE_MODULE, "factory_x", source_file=src)
+        assert result.passed, result.violations
+
+    def test_the_backward_walk_does_not_backtrack_exponentially(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The source being scanned is written by the agent under test.
+
+        `set_option`'s value is unconstrained, so its clause in
+        `_MODIFIER_ONLY_LINE` has to contain `.*`. Written as another repeatable
+        token inside `(?:\\s+TOKEN)*` that makes the split between repetitions
+        ambiguous, and the match time then doubles per token — a one-line hang
+        of the trust root, and of `math-prove`'s gate with it. It is a
+        whole-line alternative instead, which is linear.
+
+        25 repetitions is chosen so the regression FAILS rather than HANGS.
+        Measured on this input: exponential 7.98s, linear 0.000027s. A hang
+        would be the worse outcome — there is no global pytest timeout
+        configured, and `re.match` is a single C call, so SIGALRM-based
+        `pytest.mark.timeout` could not interrupt it either. The 2s bound sits
+        four-fold under the regression and five orders of magnitude above the
+        fixed version, so no amount of machine load can make it flaky.
+        """
+        import time
+
+        src = tmp_path / "probe.lean"
+        src.write_text(
+            " ".join(["set_option a b in"] * 25) + " X\n"
+            "theorem factory_x : 1 = 1 := rfl\n",
+            encoding="utf-8",
+        )
+        env = _stub_env(
+            tmp_path, monkeypatch, (0, "'factory_x' does not depend on any axioms", "")
+        )
+        started = time.monotonic()
+        verify_declaration(env, FIXTURE_MODULE, "factory_x", source_file=src)
+        assert time.monotonic() - started < 2.0
+
+    def test_set_option_in_does_not_stop_the_backward_walk(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`unsafe`, then a `set_option ... in` line, then the declaration.
+
+        All three are legal in that order. Before `_MODIFIER_TOKEN` learned
+        about `set_option ... in`, the walk stopped at that line and the
+        `unsafe` above it was never seen.
+        """
+        src = tmp_path / "probe.lean"
+        src.write_text(
+            "unsafe\nset_option maxHeartbeats 400000 in\ndef factory_x : Nat := factory_x\n",
+            encoding="utf-8",
+        )
+        env = _stub_env(
+            tmp_path, monkeypatch, (0, "'factory_x' does not depend on any axioms", "")
+        )
+        result = verify_declaration(env, FIXTURE_MODULE, "factory_x", source_file=src)
+        assert not result.passed
+        assert any(
+            "forbidden modifier 'unsafe'" in v for v in result.violations
+        ), result.violations
+
+
 class TestHarnessInjection:
     """Regression for the crafted-`decl` hole.
 
@@ -442,6 +619,99 @@ class TestCheckedTypeIsReported:
         assert result.checked_type is True
 
 
+class TestTypeMismatchIsReported:
+    """Check 5's failing arm — nothing fast was holding it.
+
+    `test_present_expected_type_reports_checked` above stubs a PASSING type
+    harness, so it pins `checked_type=True` and nothing else: deleting
+    `if type_code != 0: violations.append(...)` left the fast suite green while
+    every wrong statement started verifying as sound.
+    """
+
+    def test_failing_type_harness_rejects(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Per-call results, in the order verify_declaration issues them:
+        # axioms (clean), safe-code probe (ok), type harness (FAILS). A single
+        # shared failure would be eaten by the axiom harness's early return.
+        env = _stub_env(
+            tmp_path,
+            monkeypatch,
+            [
+                (0, CLEAN_AXIOM_OUTPUT, ""),
+                (0, "", ""),
+                (
+                    1,
+                    "probe.lean:2:0: error: type mismatch\n"
+                    "  factory_honest\nhas type\n  1 + 1 = 2",
+                    "",
+                ),
+            ],
+        )
+        result = verify_declaration(
+            env,
+            FIXTURE_MODULE,
+            "factory_honest",
+            expected_type="1 + 1 = 3",
+            source_file=FIXTURES / "honest.lean",
+        )
+        assert not result.passed
+        assert result.checked_type is True
+        assert any("does not inhabit the target type" in v for v in result.violations), (
+            result.violations
+        )
+        # Lean's own words, not just the hardcoded prefix.
+        assert any("1 + 1 = 2" in v for v in result.violations), result.violations
+        # Nothing but the type harness rejected it.
+        assert result.axioms == []
+
+    def test_the_type_harness_asks_the_right_question(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The expected type is parenthesised — an unbracketed `a → b` reassociates."""
+        sources: list[str] = []
+        env = _stub_env(
+            tmp_path, monkeypatch, (0, CLEAN_AXIOM_OUTPUT, ""), sources=sources
+        )
+        verify_declaration(
+            env,
+            FIXTURE_MODULE,
+            "factory_honest",
+            expected_type="1 + 1 = 2",
+            source_file=FIXTURES / "honest.lean",
+        )
+        assert any(
+            "example : (1 + 1 = 2) := factory_honest" in s for s in sources
+        ), sources
+
+    def test_the_type_harness_is_skipped_once_something_else_failed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A Lean invocation is not free and the verdict cannot change.
+
+        Two results are supplied, not three: `_stub_env` raises if a third
+        `run_snippet` call is made, so this fails loudly rather than silently
+        if the skip is ever removed.
+        """
+        env = _stub_env(
+            tmp_path,
+            monkeypatch,
+            [
+                (0, "'factory_honest' depends on axioms: [sorryAx]", ""),
+                (0, "", ""),
+            ],
+        )
+        result = verify_declaration(
+            env,
+            FIXTURE_MODULE,
+            "factory_honest",
+            expected_type="1 + 1 = 2",
+            source_file=FIXTURES / "honest.lean",
+        )
+        assert not result.passed
+        assert result.checked_type is False
+
+
 @pytest.mark.slow
 class TestVerifyAgainstRealLean:
     """Requires a provisioned Lean project. Run with `pytest -m slow`."""
@@ -516,6 +786,30 @@ class TestVerifyAgainstRealLean:
             "not referenceable from safe code" in v for v in result.violations
         ), result.violations
         assert any("forbidden modifier 'unsafe'" in v for v in result.violations)
+
+    def test_skip_kernel_tc_is_rejected(self, env: LeanEnv) -> None:
+        """The one option that switches the kernel off, against the real toolchain.
+
+        The fixture proves `False`. Measured on 4.33.1 before this check
+        existed: `verify_declaration` returned passed=True with an empty
+        violation list. Each of the other checks is asserted BLIND separately,
+        so a future "simplification" that drops the option scan and leans on
+        one of them cannot pass this test.
+        """
+        result = verify_declaration(
+            env, f"{FIXTURE_MODULE}.skip_kernel_tc", "factory_skip_kernel_tc",
+            source_file=FIXTURES / "skip_kernel_tc.lean",
+        )
+        assert not result.passed
+        assert any("debug.skipKernelTC" in v for v in result.violations), result.violations
+        # check 2 is blind: the option mints no axiom.
+        assert set(result.axioms) <= AXIOM_WHITELIST, "the axiom check cannot see it"
+        # check 3 is blind: what it leaves behind is an ordinary safe theorem.
+        assert not any(
+            "not referenceable from safe code" in v for v in result.violations
+        ), result.violations
+        # check 4's modifier half is blind: `set_option` is not a modifier.
+        assert not any("forbidden modifier" in v for v in result.violations), result.violations
 
     def test_partial_declaration_is_rejected(self, env: LeanEnv) -> None:
         """`partial` reaches neither the axiom list nor the kernel probe.

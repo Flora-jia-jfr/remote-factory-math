@@ -1,7 +1,8 @@
 """Proof verification — the factory's trust root.
 
-The judgement here runs OUTSIDE the agent boundary. No agent self-report is
-ever accepted as evidence that a proof is sound.
+The judgement here is made OUTSIDE the agent: no agent self-report is ever
+accepted as evidence that a proof is sound. That is a statement about
+authorship, not about reach — see "What this module does NOT establish" below.
 
 Three of the checks collapse into one mechanism: `#print axioms` reports
 `sorryAx` for any use of sorry (including synthetic sorries produced by failing
@@ -15,7 +16,7 @@ versions (4.33.1 does not emit the `Lean.ofReduceBool` that older writeups
 describe). A blacklist of known-bad axiom names would have silently stopped
 catching it. A whitelist does not need to predict the name.
 
-Three things the axiom set does NOT cover, each measured on Lean 4.33.1:
+Four things the axiom set does NOT cover, each measured on Lean 4.33.1:
 
 * **A stale `.olean`.** `lake env lean` only sets up an environment — it never
   builds. `import M` therefore binds whatever artifact is already on disk, and
@@ -34,11 +35,47 @@ Three things the axiom set does NOT cover, each measured on Lean 4.33.1:
   parsing any source text. (`noncomputable` is load-bearing: a plain
   `example := @decl` fails on legitimate noncomputable declarations, which are
   everywhere in mathlib.)
+* **`set_option debug.skipKernelTC true`.** It makes `addDecl` skip the kernel
+  entirely, mints no axiom, and leaves behind an ordinary safe `theorem` — so
+  checks 2 and 3 both pass. Measured: a fixture proving `False` through it
+  verified as PASSED with an empty axiom list. It is caught by a whole-file
+  textual scan; see `_FORBIDDEN_OPTIONS`.
 
 The remaining modifier check — `partial` and `@[implemented_by` — is a
 best-effort textual scan that unusual-but-legal formatting can evade. Neither
 modifier can reach the kernel, so nothing sound rests on it; see
 `_check_modifiers` for the limits and the reasoning.
+
+What this module does NOT establish, even when it returns PASSED
+---------------------------------------------------------------
+
+The list above is about gaps in `#print axioms`. These are about the shape of
+the whole approach, and no amount of work inside this file closes them.
+
+* **The harness elaborates inside the module under test.** Check 2 runs
+  `import {module}` and then `#print axioms`. An imported module can install
+  `elab`, `macro_rules`, `syntax` or `@[command_elab]` extensions that are
+  active in the importing file's own elaboration — including, in principle, a
+  `#print axioms` that prints whatever it likes. This is a structural property
+  of `import`, not a bug to be patched here, and it is why the Lean community's
+  answer to genuinely untrusted code is external kernel replay
+  (`lean4checker`, which re-checks the compiled environment with no
+  elaboration in the loop) rather than `#print axioms`. Adopting it is future
+  work; until then, PASSED means "sound against an author who did not attack
+  the elaborator".
+* **`--source` sees one file; the build sees the project.** The modifier and
+  option scans read exactly the file the caller names, while `lake build` and
+  `import` pull in every module it transitively depends on. A cheat moved into
+  a helper module is outside the scan's reach. The honest form of the
+  guarantee is "sound GIVEN the project's other sources are trusted".
+* **This runs on the same filesystem as the agent that wrote the proof.**
+  "Outside the agent boundary" describes who makes the judgement, not what the
+  agent can reach while it is being made. `invoke_agent` passes
+  `dangerously_skip_permissions=True` and the prover's toolset includes
+  `Bash`, so the prover can write anywhere this process can read — this file,
+  the fixtures, the toolchain. Containerising the prover is deliberately
+  deferred to Phase 2 (design spec §D1); there is no isolation today and this
+  module should not be read as providing any.
 """
 
 from __future__ import annotations
@@ -58,7 +95,38 @@ log = structlog.get_logger()
 AXIOM_WHITELIST: frozenset[str] = frozenset({"propext", "Quot.sound", "Classical.choice"})
 
 #: Declaration modifiers that move the proof outside the kernel's guarantees.
+#: Scanned over the declaration's source header only — see `_check_modifiers`.
 _FORBIDDEN_MODIFIERS = ("unsafe", "partial", "@[implemented_by")
+
+#: Options that switch off a kernel guarantee, scanned over the WHOLE source
+#: file rather than the declaration's header.
+#:
+#: `debug.skipKernelTC` makes `addDecl` call `addDeclWithoutChecking`
+#: (`Lean/AddDecl.lean:22-28` in the pinned toolchain), so the elaborated term
+#: is never re-checked by the kernel. Lean's own description: "setting this
+#: option to true may compromise soundness because your proofs will not be
+#: checked by the Lean kernel". It is the most direct escape hatch there is,
+#: and no other check in this module can see it: it mints no axiom, so the
+#: whitelist is blind, and the declaration it produces is an ordinary safe
+#: `theorem`, so the kernel probe passes. Measured on 4.33.1 — see
+#: `tests/lean/fixtures/skip_kernel_tc.lean`, which proves `False` and, before
+#: this check existed, verified as PASSED with an empty axiom list.
+#:
+#: The scan is whole-file because the option has three legal spellings and only
+#: two of them sit next to the declaration: `set_option ... in theorem ...`
+#: (inline), `set_option ... in` on the preceding line, and a bare
+#: `set_option debug.skipKernelTC true` at file or section scope, which applies
+#: to every declaration after it and can be hundreds of lines away. A header
+#: scan provably cannot catch the third. The usual objection to scanning the
+#: whole file — `partial` is a substring of `partialOrder`, so it would reject
+#: most of mathlib — does not apply: `debug.skipKernelTC` is not a substring of
+#: any legitimate identifier, and there is no honest reason for the source of a
+#: proof under verification to mention it at all.
+#:
+#: The other soundness-relevant `debug.*` options in 4.33.1 (`proofAsSorry`,
+#: `byAsSorry`, `terminalTacticsAsSorry`) all replace the proof with `sorry`,
+#: so they mint `sorryAx` and check 2 already catches them by name.
+_FORBIDDEN_OPTIONS = ("debug.skipKernelTC",)
 
 _AXIOM_LINE = re.compile(r"depends on axioms:\s*\[(?P<axioms>[^\]]*)\]")
 _NO_AXIOMS = re.compile(r"does not depend on any axioms")
@@ -72,8 +140,28 @@ _LEAN_IDENT = re.compile(r"\A[\w'!?]+(?:\.[\w'!?]+)*\Z")
 
 #: A line carrying nothing but declaration modifiers or attributes. Used to
 #: extend the modifier scan backwards over `unsafe` written on its own line.
+#:
+#: A `set_option NAME VALUE in` line counts as one of these. It is not a
+#: modifier, but Lean allows it in exactly the same position, so a line of it
+#: sitting between a modifier and the declaration used to stop the backward
+#: walk one line short — `unsafe`, then `set_option maxHeartbeats 400000 in`,
+#: then `def foo` walked back only as far as the `set_option` line and
+#: reported nothing.
+#:
+#: It is a whole-line ALTERNATIVE rather than another repeatable token, and
+#: that is load-bearing. `set_option`'s value is unconstrained, so the token
+#: would have to contain `.+`; a `.+` inside the repeated `(?:\s+TOKEN)*` group
+#: makes the split between repetitions ambiguous, and the match time then
+#: doubles per token on a failing line. Measured: 20 repetitions of
+#: `set_option a b in` in a 361-character line took 0.25s, 18 took 0.06s — so
+#: ~30 would hang the verifier for minutes on source an agent chose. The
+#: modifier tokens are all fixed strings or `\]`-anchored, which is why they
+#: can safely repeat.
 _MODIFIER_TOKEN = r"(?:unsafe|partial|private|protected|noncomputable|@\[[^\]]*\])"
-_MODIFIER_ONLY_LINE = re.compile(rf"\A\s*{_MODIFIER_TOKEN}(?:\s+{_MODIFIER_TOKEN})*\s*\Z")
+_SET_OPTION_IN = r"set_option\s+[\w.]+\s+.*\s+in"
+_MODIFIER_ONLY_LINE = re.compile(
+    rf"\A\s*(?:{_MODIFIER_TOKEN}(?:\s+{_MODIFIER_TOKEN})*|{_SET_OPTION_IN})\s*\Z"
+)
 
 
 class VerifyResult(BaseModel):
@@ -140,12 +228,23 @@ def _detail(stdout: str, stderr: str, limit: int = 400) -> str:
 
 
 def _check_modifiers(source: str, decl: str) -> list[str]:
-    """Flag forbidden declaration modifiers on *decl* in *source*. BEST EFFORT.
+    """Flag forbidden modifiers on *decl*, and forbidden options anywhere. BEST EFFORT.
 
-    This is a textual scan, not a parse, and it is not a security boundary. It
-    covers the line naming *decl* plus any immediately preceding lines that are
-    nothing but modifiers, because Lean's declaration modifiers sit before the
-    `def`/`theorem` keyword and the grammar allows a newline between them.
+    Two scans with different scopes:
+
+    * `_FORBIDDEN_OPTIONS` over the WHOLE file. These switch off a kernel
+      guarantee for everything in their scope, and their scope is not tied to
+      any one declaration — see the comment on `_FORBIDDEN_OPTIONS`. This one
+      is not best-effort in the same sense: a whole-file substring test for a
+      token no legitimate source contains has nowhere to hide.
+    * `_FORBIDDEN_MODIFIERS` over the declaration's source header, described
+      below.
+
+    The modifier scan is a textual scan, not a parse, and it is not a security
+    boundary. It covers the line naming *decl* plus any immediately preceding
+    lines that are nothing but modifiers, because Lean's declaration modifiers
+    sit before the `def`/`theorem` keyword and the grammar allows a newline
+    between them.
 
     Known, accepted limits — all of these are legal Lean:
 
@@ -157,7 +256,7 @@ def _check_modifiers(source: str, decl: str) -> list[str]:
       unrelated name can produce a false positive
     * it can report the same modifier twice
 
-    Nothing sound rests on it being complete:
+    Nothing sound rests on the MODIFIER scan being complete:
 
     * `unsafe` is the only one of the three that can produce an unsound proof
       (`unsafe def x : False := x` compiles, and depends on no axioms). It is
@@ -171,12 +270,19 @@ def _check_modifiers(source: str, decl: str) -> list[str]:
       term. The only route from there to a proof is `native_decide`, which the
       axiom whitelist catches by name.
 
-    So the value here is that the modifier is named in the verdict. Do not
-    chase completeness: that road ends at reimplementing Lean's parser, and its
-    usual first step — scanning the whole file — is worse than useless, because
-    `partial` is a substring of `partialOrder` and would reject most of mathlib.
+    So the value there is that the modifier is named in the verdict. Do not
+    chase completeness for those three: that road ends at reimplementing Lean's
+    parser, and its usual first step — scanning the whole file — is worse than
+    useless, because `partial` is a substring of `partialOrder` and would
+    reject most of mathlib. The option scan gets to be whole-file precisely
+    because its tokens have no such collision.
     """
     violations: list[str] = []
+    for option in _FORBIDDEN_OPTIONS:
+        if option in source:
+            violations.append(
+                f"source sets forbidden option '{option}', which disables a kernel check"
+            )
     lines = source.splitlines()
     for index, line in enumerate(lines):
         if decl not in line:
@@ -213,10 +319,12 @@ def verify_declaration(
          sorry, native_decide and user axioms in one check
       3. *decl* is referenceable from safe code, which rules out `unsafe`
          kernel-side, reading no source text
-      4. a BEST-EFFORT textual scan finds no forbidden modifier in the
-         declaration's source header. Unusual-but-legal formatting evades this
-         one — see `_check_modifiers` for what it does and does not catch, and
-         for why nothing sound depends on it
+      4. the source file sets no kernel-disabling option anywhere (a whole-file
+         scan — `set_option debug.skipKernelTC true` is invisible to every
+         other check here), and a BEST-EFFORT textual scan finds no forbidden
+         modifier in the declaration's source header. Unusual-but-legal
+         formatting evades the modifier half — see `_check_modifiers` for what
+         each half does and does not catch
       5. if *expected_type* is given, the declaration inhabits it
 
     Only 5 is optional, and its absence is reported in `checked_type` rather
