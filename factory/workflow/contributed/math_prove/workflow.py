@@ -147,7 +147,16 @@ def workflow() -> Workflow:
         ),
         gate_prompt="",
         reads={"lean/FactoryMath/Target.lean"},
-        writes={".factory/archive/experiments/math-prove-verdict.json"},
+        # NOT writes={".factory/archive/experiments/math-prove-verdict.json"}: the
+        # gate DOES write that file as a side effect of its command (see
+        # _VERIFY_CLASSIFY_PY above), but WorkflowExecutor._execute_gate never
+        # merges a GateNode's `.writes` into `completed_files` on any branch
+        # (unlike every other node type) — declaring it here would make
+        # `archive.reads` below wait on a dependency the executor can never
+        # satisfy, hanging for _wait_for_reads's full 60s timeout and then
+        # halting. The edge `gate_verify --PROCEED--> archive` already
+        # guarantees ordering; nothing here needs to also model it as a
+        # tracked data dependency.
     )
 
     nodes["archive"] = FnNode(
@@ -161,7 +170,10 @@ def workflow() -> Workflow:
             "&& echo 'math-prove verdict archived: "
             ".factory/archive/experiments/math-prove-verdict.json'"
         ),
-        reads={".factory/archive/experiments/math-prove-verdict.json"},
+        # NOT reads={".factory/archive/experiments/math-prove-verdict.json"}: see
+        # the comment on gate_verify above — that file is never registered in
+        # completed_files, so declaring it as a read here would deadlock this
+        # node behind _wait_for_reads instead of letting it run.
     )
 
     edges = [

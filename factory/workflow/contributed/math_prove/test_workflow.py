@@ -309,3 +309,62 @@ class TestMathProveArchiveReusesGateOutput:
         # The stub was invoked exactly once — by gate_verify. archive read the
         # file gate_verify already wrote instead of calling `factory` again.
         assert counter_file.read_text() == "x"
+
+
+class TestMathProveExecutionReachesArchive:
+    """Regression test for a Critical bug introduced and then reverted in this
+    file's history: gate_verify.writes and archive.reads were briefly declared
+    to model "archive consumes the verdict JSON gate_verify wrote" — which
+    passes validate_graph()'s purely-static check — but
+    WorkflowExecutor._execute_gate (executor.py) never merges a GateNode's
+    `.writes` into `completed_files` on ANY branch (PROCEED, RELOOP, or HALT),
+    unlike every other node type. No GateNode anywhere in this codebase has
+    ever set `.writes`, for that reason. With archive.reads declared,
+    _wait_for_reads would find that dependency permanently missing and block
+    for its full 60s timeout before halting — turning every successful proof
+    run into a silent timeout, with the verdict already sitting correctly on
+    disk the whole time.
+
+    This drives the real dispatch entry point, _execute_from — the same
+    method WorkflowExecutor.execute() calls internally — starting at
+    gate_verify, so it actually passes through _wait_for_reads for both
+    gate_verify and archive, unlike TestMathProveArchiveReusesGateOutput
+    above (which calls _evaluate_gate/_run_node directly and would not have
+    caught this).
+
+    This test FAILS if gate_verify.writes / archive.reads are reinstated:
+    archive.reads would then be non-empty and permanently unsatisfied (nothing
+    ever adds that path to completed_files), so _execute_from("archive") would
+    time out after 60s and halt — flipping `result.halted` to True and leaving
+    "archive" out of `result.node_outputs`. Confirmed by code inspection of
+    _wait_for_reads's loop condition (node.reads - self.completed_files) and
+    by running _wait_for_reads standalone with asyncio.sleep patched to a
+    no-op, which still hits the timeout branch and sets `result.halted = True`
+    — see the fix report for that run's output. The full 60s path is
+    intentionally not reproduced in this suite; asserting the fixed,
+    non-halted behavior is what a passing run of this test means."""
+
+    async def test_passing_gate_reaches_archive_without_halting(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        _install_stub_factory(bin_dir, _PASS_JSON, 0)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+        wf = workflow()
+        executor = WorkflowExecutor(wf, tmp_path)
+        # Seed completed_files as if librarian and prover already ran, so
+        # gate_verify's own (unrelated) reads dependency is satisfied and this
+        # test can isolate the gate_verify -> archive transition without also
+        # stubbing the agent-backed nodes upstream of it.
+        executor.completed_files |= {
+            ".factory/reviews/librarian-latest.md",
+            "lean/FactoryMath/Target.lean",
+        }
+
+        await executor._execute_from("gate_verify")
+
+        assert executor.result.halted is False, executor.result.halt_reason
+        assert "archive" in executor.result.node_outputs
+        assert executor.result.nodes_executed == 2  # gate_verify, then archive
