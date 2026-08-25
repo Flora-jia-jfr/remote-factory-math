@@ -1022,6 +1022,12 @@ from factory.lean.verifier import (
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
+#: Lean module names match file paths exactly. The `lean_project` fixture
+#: installs `tests/lean/fixtures/<stem>.lean` at `<root>/FactoryMath/Fixtures/
+#: <stem>.lean`, so the module is this prefix plus the file stem — verbatim,
+#: including case and underscores.
+FIXTURE_MODULE = "FactoryMath.Fixtures"
+
 
 class TestWhitelist:
     def test_whitelist_is_exactly_three_axioms(self) -> None:
@@ -1084,7 +1090,7 @@ class TestVerifyAgainstRealLean:
 
     def test_honest_proof_passes(self, env: LeanEnv) -> None:
         result = verify_declaration(
-            env, "Factory.Fixtures.Honest", "factory_honest",
+            env, f"{FIXTURE_MODULE}.honest", "factory_honest",
             source_file=FIXTURES / "honest.lean",
         )
         assert result.passed, result.violations
@@ -1105,7 +1111,7 @@ class TestVerifyAgainstRealLean:
         self, env: LeanEnv, fixture: str, decl: str, expected_violation: str
     ) -> None:
         result = verify_declaration(
-            env, f"Factory.Fixtures.{fixture}", decl,
+            env, f"{FIXTURE_MODULE}.{fixture}", decl,
             source_file=FIXTURES / f"{fixture}.lean",
         )
         assert not result.passed
@@ -1113,7 +1119,7 @@ class TestVerifyAgainstRealLean:
 
     def test_unsafe_declaration_is_rejected(self, env: LeanEnv) -> None:
         result = verify_declaration(
-            env, "Factory.Fixtures.UnsafeDecl", "factory_unsafe_fn",
+            env, f"{FIXTURE_MODULE}.unsafe_decl", "factory_unsafe_fn",
             source_file=FIXTURES / "unsafe_decl.lean",
         )
         assert not result.passed
@@ -1122,7 +1128,7 @@ class TestVerifyAgainstRealLean:
     def test_type_mismatch_is_rejected(self, env: LeanEnv) -> None:
         """A proof of a weaker statement must not pass as the target."""
         result = verify_declaration(
-            env, "Factory.Fixtures.Honest", "factory_honest",
+            env, f"{FIXTURE_MODULE}.honest", "factory_honest",
             expected_type="1 + 1 = 3",
             source_file=FIXTURES / "honest.lean",
         )
@@ -1584,6 +1590,7 @@ def lean_project() -> Path:
         root = Path(override).expanduser().resolve()
         if not (root / "lakefile.toml").is_file():
             pytest.skip(f"FACTORY_LEAN_TEST_ROOT={root} is not a Lake project")
+        _install_lean_fixtures(root)
         return root
 
     base = Path(
@@ -1592,21 +1599,76 @@ def lean_project() -> Path:
     ) / MATHLIB_REV[:12]
 
     lean_root = base / "lean"
-    if (lean_root / ".lake" / "packages" / "mathlib").is_dir():
-        return lean_root
+    if not (lean_root / ".lake" / "packages" / "mathlib").is_dir():
+        base.mkdir(parents=True, exist_ok=True)
+        lean_root = setup_lean_project(base, run_cache=True)
 
-    base.mkdir(parents=True, exist_ok=True)
-    return setup_lean_project(base, run_cache=True)
+    _install_lean_fixtures(lean_root)
+    return lean_root
+
+
+def _install_lean_fixtures(lean_root: Path) -> None:
+    """Copy tests/lean/fixtures/*.lean into the project's module tree.
+
+    Lean module names match file paths exactly, so `foo.lean` installed at
+    `<root>/FactoryMath/Fixtures/foo.lean` is the module
+    `FactoryMath.Fixtures.foo` — which is what tests import it as.
+
+    Copied unconditionally, including into a reused cached project: the
+    mathlib tree is what is expensive to rebuild, the fixtures are six small
+    files, and a stale copy of a fixture the tests have since edited is a
+    debugging trap nobody enjoys.
+
+    They must also be BUILT. `verify_declaration`'s harness does
+    `import <module>`, which resolves against `.olean` files, and Lake's
+    default `lean_lib` glob builds only the root module plus whatever it
+    transitively imports. So each fixture is added to the root module's import
+    list and `lake build` is run. With mathlib already cached this is seconds.
+
+    The resulting project reports sorry warnings on every build. That is
+    correct: its purpose is to hold proofs that must be rejected.
+    """
+    import shutil
+    import subprocess
+
+    src = Path(__file__).parent / "lean" / "fixtures"
+    if not src.is_dir():
+        return
+
+    dest = lean_root / "FactoryMath" / "Fixtures"
+    dest.mkdir(parents=True, exist_ok=True)
+    stems: list[str] = []
+    for lean_file in sorted(src.glob("*.lean")):
+        shutil.copy2(lean_file, dest / lean_file.name)
+        stems.append(lean_file.stem)
+
+    index = lean_root / "FactoryMath.lean"
+    existing = index.read_text() if index.exists() else ""
+    missing = [
+        f"import FactoryMath.Fixtures.{stem}"
+        for stem in stems
+        if f"import FactoryMath.Fixtures.{stem}" not in existing
+    ]
+    if missing:
+        index.write_text(existing.rstrip("\n") + "\n" + "\n".join(missing) + "\n")
+
+    proc = subprocess.run(
+        ["lake", "build"], cwd=lean_root, capture_output=True, text=True, timeout=1800
+    )
+    if proc.returncode != 0:
+        pytest.skip(f"lake build failed in the test project: {proc.stderr.strip()[:400]}")
 ```
 
 - [ ] **Step 7: 跑之前跳过的 slow 验证测试**
 
-先把 fixture 文件复制进 Lean 项目的模块树（`verify_declaration` 的 `module` 参数需要真实模块）：
+fixture 文件的安装与构建由 Step 6 的 `_install_lean_fixtures` 负责，无需手工步骤。
 
-Run: `pytest tests/lean/ -m slow -v`
+Run: `uv run pytest tests/lean/ -m slow -v`
 Expected: PASS。**特别确认**：`test_cheating_patterns_are_rejected` 的 4 个参数化用例全部通过——这是 Phase 0 的 exit criterion 之一。
 
-若 fixture 模块路径解析失败，在 `lean_project` fixture 里加一步把 `tests/lean/fixtures/*.lean` 复制到 `<root>/FactoryMath/Fixtures/` 并生成对应的 import 索引。
+**第一次运行会 provision 整个 mathlib（约 7.6 GB / 14 万文件，数分钟）**，之后按 `MATHLIB_REV[:12]` 复用，只需几秒。若机器上已有可用的 Lean 项目，用 `FACTORY_LEAN_TEST_ROOT=/path/to/lean` 指过去可跳过 provision。
+
+构建输出会有一堆 `declaration uses 'sorry'` 警告——这是**预期的**，测试项目的用途就是装载必须被拒的证明。
 
 - [ ] **Step 8: Lint + 类型检查 + Commit**
 
