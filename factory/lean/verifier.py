@@ -39,7 +39,6 @@ Three things the axiom set does NOT cover, each measured on Lean 4.33.1:
 from __future__ import annotations
 
 import re
-import subprocess
 from pathlib import Path
 
 import structlog
@@ -70,10 +69,6 @@ _LEAN_IDENT = re.compile(r"\A[\w'!?]+(?:\.[\w'!?]+)*\Z")
 #: extend the modifier scan backwards over `unsafe` written on its own line.
 _MODIFIER_TOKEN = r"(?:unsafe|partial|private|protected|noncomputable|@\[[^\]]*\])"
 _MODIFIER_ONLY_LINE = re.compile(rf"\A\s*{_MODIFIER_TOKEN}(?:\s+{_MODIFIER_TOKEN})*\s*\Z")
-
-#: A warm `lake build` of one module is seconds; a cold mathlib build is an
-#: hour. This bounds the pathological case without failing the ordinary one.
-_BUILD_TIMEOUT = 1800.0
 
 
 class VerifyResult(BaseModel):
@@ -137,25 +132,6 @@ def _detail(stdout: str, stderr: str, limit: int = 400) -> str:
     land, indistinguishably.
     """
     return (stdout.strip() or stderr.strip())[:limit]
-
-
-def _lake_build(
-    env: LeanEnv, module: str, *, timeout: float = _BUILD_TIMEOUT
-) -> tuple[int, str, str]:
-    """Build *module* so the axiom report describes current source, not history.
-
-    This belongs in `LeanEnv` alongside the other Lake knowledge; it lives here
-    because Task 6 was told not to modify `factory/lean/env.py`. Move it when
-    that constraint lifts.
-    """
-    proc = subprocess.run(
-        ["lake", "build", module],
-        cwd=env.root,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-    return proc.returncode, proc.stdout, proc.stderr
 
 
 def _check_modifiers(source: str, decl: str) -> list[str]:
@@ -237,7 +213,7 @@ def verify_declaration(
     # 1. Rebuild. Without this the whole function attests to whatever `.olean`
     #    happened to be on disk, which is the previous, honest version of a
     #    proof an agent has since rewritten.
-    build_code, build_out, build_err = _lake_build(env, module)
+    build_code, build_out, build_err = env.build_module(module)
     if build_code != 0:
         violations.append(f"`lake build {module}` failed: {_detail(build_out, build_err)}")
         return VerifyResult(passed=False, declaration=decl, violations=violations)

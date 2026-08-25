@@ -96,7 +96,7 @@ def _stub_env(
     (tmp_path / "lakefile.toml").write_text("")
     env = LeanEnv(tmp_path)
     monkeypatch.setattr(env, "run_snippet", lambda *a, **kw: snippet_result)
-    monkeypatch.setattr("factory.lean.verifier._lake_build", lambda *a, **kw: build_result)
+    monkeypatch.setattr(env, "build_module", lambda *a, **kw: build_result)
     return env
 
 
@@ -218,7 +218,7 @@ class TestHarnessInjection:
             return (0, "", "")
 
         monkeypatch.setattr(env, "run_snippet", _snippet)
-        monkeypatch.setattr("factory.lean.verifier._lake_build", _build)
+        monkeypatch.setattr(env, "build_module", _build)
         return env
 
     def test_injected_decl_is_rejected_before_reaching_lean(

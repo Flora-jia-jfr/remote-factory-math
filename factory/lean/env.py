@@ -17,6 +17,10 @@ log = structlog.get_logger()
 
 _LAKEFILES = ("lakefile.toml", "lakefile.lean")
 
+#: A warm single-module `lake build` is seconds; a cold mathlib build is an
+#: hour. This bounds the pathological case without failing the ordinary one.
+_BUILD_TIMEOUT = 1800.0
+
 
 class LeanNotFoundError(Exception):
     """Raised when a directory is not the root of a Lake project."""
@@ -60,6 +64,29 @@ class LeanEnv:
             cmd.append("--json")
         cmd.append(str(file))
         log.debug("lean.run", cmd=cmd, cwd=str(self.root))
+        proc = subprocess.run(
+            cmd,
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+
+    def build_module(
+        self,
+        module: str,
+        *,
+        timeout: float = _BUILD_TIMEOUT,
+    ) -> tuple[int, str, str]:
+        """Build *module* with Lake and return (returncode, stdout, stderr).
+
+        `lake env lean` sets up an environment but never builds, so `import M`
+        binds whatever `.olean` is already on disk. Anything that needs its
+        answer to describe the source as it stands now has to build first.
+        """
+        cmd = ["lake", "build", module]
+        log.debug("lean.build", cmd=cmd, cwd=str(self.root))
         proc = subprocess.run(
             cmd,
             cwd=self.root,

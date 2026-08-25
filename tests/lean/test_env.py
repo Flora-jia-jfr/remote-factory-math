@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -45,3 +47,80 @@ class TestLeanEnvConstruction:
     def test_command_prefix_uses_lake_env_lean(self, tmp_path: Path) -> None:
         (tmp_path / "lakefile.toml").write_text("")
         assert LeanEnv(tmp_path).command_prefix() == ["lake", "env", "lean"]
+
+
+class TestBuildModule:
+    """`lake env lean` never builds, so callers that need current source need this.
+
+    Argv-level tests only — the real build behaviour is covered by the slow
+    tests in test_verifier.py.
+    """
+
+    @staticmethod
+    def _capture(monkeypatch: pytest.MonkeyPatch, seen: dict[str, Any]) -> None:
+        def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            seen.update(cmd=cmd, **kwargs)
+            return subprocess.CompletedProcess(cmd, 0, "Build completed successfully.", "")
+
+        monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    def test_composes_lake_build_argv(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "lakefile.toml").write_text("")
+        seen: dict[str, Any] = {}
+        self._capture(monkeypatch, seen)
+
+        result = LeanEnv(tmp_path).build_module("FactoryMath.Fixtures.honest")
+
+        assert seen["cmd"] == ["lake", "build", "FactoryMath.Fixtures.honest"]
+        assert seen["cwd"] == tmp_path
+        assert result == (0, "Build completed successfully.", "")
+
+    def test_runs_in_the_project_root_and_captures_both_streams(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "lakefile.toml").write_text("")
+        seen: dict[str, Any] = {}
+        self._capture(monkeypatch, seen)
+
+        LeanEnv(tmp_path).build_module("FactoryMath")
+
+        assert seen["capture_output"] is True
+        assert seen["text"] is True
+
+    def test_default_timeout_bounds_a_cold_build(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A cold mathlib build is an hour; the default must not cut it short."""
+        (tmp_path / "lakefile.toml").write_text("")
+        seen: dict[str, Any] = {}
+        self._capture(monkeypatch, seen)
+
+        LeanEnv(tmp_path).build_module("FactoryMath")
+
+        assert seen["timeout"] == 1800.0
+
+    def test_timeout_is_forwarded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "lakefile.toml").write_text("")
+        seen: dict[str, Any] = {}
+        self._capture(monkeypatch, seen)
+
+        LeanEnv(tmp_path).build_module("FactoryMath", timeout=12.5)
+
+        assert seen["timeout"] == 12.5
+
+    def test_returns_the_failure_code_rather_than_raising(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failed build is an answer the caller turns into a violation."""
+        (tmp_path / "lakefile.toml").write_text("")
+
+        def _fail(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 1, "error: build failed", "")
+
+        monkeypatch.setattr(subprocess, "run", _fail)
+
+        assert LeanEnv(tmp_path).build_module("Nope") == (1, "error: build failed", "")
