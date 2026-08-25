@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
+
 from factory.cli import build_parser
 
 
@@ -41,3 +45,25 @@ class TestLeanHandlerRegistered:
         import factory.cli as cli
 
         assert hasattr(cli, "cmd_lean")
+
+    def test_check_dispatch_exits_nonzero_with_no_lake_project(
+        self, tmp_path: Path
+    ) -> None:
+        """Traverses the real dispatch: main() -> handlers["lean"] -> cmd_lean ->
+        _cmd_check -> _resolve_env, rather than asserting the wiring by inspection.
+
+        A typo in the handlers dict's "lean" key would pass every other test here
+        (the export-side `hasattr` check above would still be true) while
+        `factory lean check ...` failed at runtime with "Unknown command: lean" —
+        that failure mode returns an int 1 rather than raising, so it would NOT
+        raise SystemExit here and this test would catch the regression.
+
+        tmp_path guarantees no stray Lake project is found by the upward walk.
+        """
+        from factory.cli._main import main
+
+        missing = tmp_path / "foo.lean"
+        with pytest.raises(SystemExit) as exc_info:
+            main(["lean", "check", str(missing)])
+        assert exc_info.value.code
+        assert "no Lake project found" in str(exc_info.value.code)
