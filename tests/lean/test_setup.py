@@ -12,6 +12,7 @@ from factory.lean.setup import (
     render_mcp_config,
     write_scaffold,
 )
+from tests.conftest import _pending_fixture_imports
 
 
 class TestPinnedVersions:
@@ -79,3 +80,33 @@ class TestWriteScaffold:
         first = write_scaffold(tmp_path)
         second = write_scaffold(tmp_path)
         assert first == second
+
+
+class TestPendingFixtureImportsDedup:
+    """Regression test for a prefix-substring bug caught in review.
+
+    `_install_lean_fixtures` decides which fixture imports are missing from
+    `FactoryMath.lean` by delegating to `_pending_fixture_imports`. A naive substring
+    check (`f"import FactoryMath.Fixtures.{stem}" not in existing_text`) has a prefix bug:
+    if the file already contains the line `import FactoryMath.Fixtures.sorry_direct`, the
+    shorter string `"import FactoryMath.Fixtures.sorry"` IS a substring of that line, so a
+    stem of `"sorry"` would look already-imported and never get added — even though no
+    line importing exactly `FactoryMath.Fixtures.sorry` exists. That fixture would then
+    never be built, since Lake only builds what `FactoryMath.lean` transitively imports.
+    """
+
+    def test_prefix_stem_is_not_treated_as_already_imported(self, tmp_path: Path) -> None:
+        index = tmp_path / "FactoryMath.lean"
+        index.write_text("import FactoryMath.Basic\nimport FactoryMath.Fixtures.sorry_direct\n")
+
+        missing = _pending_fixture_imports(index.read_text(), ["sorry"])
+
+        assert missing == ["import FactoryMath.Fixtures.sorry"]
+
+    def test_exact_match_is_still_deduped(self, tmp_path: Path) -> None:
+        index = tmp_path / "FactoryMath.lean"
+        index.write_text("import FactoryMath.Basic\nimport FactoryMath.Fixtures.sorry_direct\n")
+
+        missing = _pending_fixture_imports(index.read_text(), ["sorry_direct"])
+
+        assert missing == []

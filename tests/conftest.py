@@ -166,13 +166,24 @@ def lean_project() -> Path:
     cases: a tmpfs `/tmp` (7.6 GB into RAM) and a `/tmp` that gets swept
     periodically (a silent re-download). Set FACTORY_LEAN_CACHE_DIR to a
     durable local path on any machine where either is true.
+
+    `pytest -v` — the command CLAUDE.md documents as "Full suite" — collects and
+    runs this fixture's tests too; there is no default `-m 'not slow'`
+    deselection. So a missing `lake`/elan toolchain, or a `lake` that is present
+    but fails (no network, broken cache), must produce a SKIP rather than an
+    ERROR: that is the difference between a harmless zero exit and broken CI on
+    a machine that simply has no Lean installed.
     """
+    import shutil
     import tempfile
 
     from factory.lean.setup import MATHLIB_REV, setup_lean_project
 
     # `os` and `Path` are already imported at the top of conftest.py;
-    # `tempfile` is not, hence the local import above.
+    # `shutil` and `tempfile` are not, hence the local imports above.
+
+    if shutil.which("lake") is None:
+        pytest.skip("`lake` not found on PATH — install elan/Lean to run Lean-backed tests")
 
     override = os.environ.get("FACTORY_LEAN_TEST_ROOT")
     if override:
@@ -190,10 +201,32 @@ def lean_project() -> Path:
     lean_root = base / "lean"
     if not (lean_root / ".lake" / "packages" / "mathlib").is_dir():
         base.mkdir(parents=True, exist_ok=True)
-        lean_root = setup_lean_project(base, run_cache=True)
+        try:
+            lean_root = setup_lean_project(base, run_cache=True)
+        except (RuntimeError, OSError) as exc:
+            pytest.skip(f"Lean project provisioning failed: {exc}")
 
     _install_lean_fixtures(lean_root)
     return lean_root
+
+
+def _pending_fixture_imports(existing_index: str, stems: list[str]) -> list[str]:
+    """Import lines for *stems* not already present as an exact line in *existing_index*.
+
+    Compares whole stripped lines, not raw substrings. A substring test
+    (`f"import FactoryMath.Fixtures.{stem}" not in existing_index`) has a prefix bug: if
+    `existing_index` already contains the line `import FactoryMath.Fixtures.sorry_direct`,
+    then for `stem="sorry"` the substring `"import FactoryMath.Fixtures.sorry"` IS present
+    — inside that longer line — so the check would (wrongly) conclude `sorry`'s import is
+    already there and never add it. The fixture it names would then never be built, since
+    Lake only builds what `FactoryMath.lean` transitively imports.
+    """
+    existing_lines = {line.strip() for line in existing_index.splitlines()}
+    return [
+        f"import FactoryMath.Fixtures.{stem}"
+        for stem in stems
+        if f"import FactoryMath.Fixtures.{stem}" not in existing_lines
+    ]
 
 
 def _install_lean_fixtures(lean_root: Path) -> None:
@@ -233,11 +266,7 @@ def _install_lean_fixtures(lean_root: Path) -> None:
 
     index = lean_root / "FactoryMath.lean"
     existing = index.read_text() if index.exists() else ""
-    missing = [
-        f"import FactoryMath.Fixtures.{stem}"
-        for stem in stems
-        if f"import FactoryMath.Fixtures.{stem}" not in existing
-    ]
+    missing = _pending_fixture_imports(existing, stems)
     if missing:
         index.write_text(existing.rstrip("\n") + "\n" + "\n".join(missing) + "\n")
 
