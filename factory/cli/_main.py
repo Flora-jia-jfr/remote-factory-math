@@ -124,6 +124,12 @@ _COMMAND_GROUPS: list[tuple[str, list[str]]] = [
         [
             "leakage-check",
             "validate-research",
+            # `lean verify` is the Lean trust root — the deterministic check
+            # that a claimed proof is a real one. That is the same job
+            # `leakage-check` and `validate-research` do for experiment
+            # results, which is why it sits here rather than under Project
+            # Setup (where only the `lean setup` subcommand would fit).
+            "lean",
             "checkpoint",
             "resume",
             "notify",
