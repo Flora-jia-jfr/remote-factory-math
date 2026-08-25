@@ -1577,6 +1577,12 @@ def lean_project() -> Path:
     revision: provisioned once, reused forever, and automatically distinct
     when MATHLIB_REV changes. Set FACTORY_LEAN_TEST_ROOT to point CI or a
     developer at a prebuilt one.
+
+    The default location is under `tempfile.gettempdir()`, which is right when
+    TMPDIR points at real disk with room to spare, and wrong in two common
+    cases: a tmpfs `/tmp` (7.6 GB into RAM) and a `/tmp` that gets swept
+    periodically (a silent re-download). Set FACTORY_LEAN_CACHE_DIR to a
+    durable local path on any machine where either is true.
     """
     import tempfile
 
