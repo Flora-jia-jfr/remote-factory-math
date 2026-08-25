@@ -51,6 +51,51 @@ _LEAN_PROVE_TOOLS = [
     "Bash",
 ]
 
+# `factory lean verify` exits 1 on a REJECTED proof — its own documented
+# contract (factory/cli/lean.py). But WorkflowExecutor._run_shell raises
+# RuntimeError on ANY non-zero exit, and _evaluate_gate turns that straight
+# into Verdict.halt() without ever consulting _parse_fn_verdict. Run the
+# verifier unwrapped and RELOOP is dead: the first rejected proof halts the
+# whole workflow instead of looping the prover.
+#
+# So gate_verify's evaluator_command always exits 0 and classifies the result
+# into exactly one of the three first-line shapes _parse_fn_verdict understands:
+#   pass: ...    — verify ran, proof accepted
+#   reloop: ...  — verify ran, proof REJECTED. Single line only:
+#                  _parse_fn_verdict takes feedback from the text after the
+#                  first ':' on the first line, nothing past it.
+#   fail: ...    — verify could not run at all (lake missing, a crash, a
+#                  timeout). This is "we could not tell", not "the proof is
+#                  wrong" — it halts rather than sending the prover to retry
+#                  against a broken tool.
+#
+# The two are told apart by whether --json produced parseable JSON with a
+# "passed" key: verify only emits that once it actually reached a verdict.
+# When the command breaks first, main()'s catch-all prints an "Error: ..."
+# line instead (or, for a missing Lake project, an uncaught SystemExit) and
+# stdout stays empty — so json.load raises and the classifier falls to
+# `fail:`. This also doubles as archive's data source: the --json output is
+# written straight to the canonical archive path so archive can reuse it
+# instead of re-verifying.
+_VERIFY_CLASSIFY_PY = (
+    "import json\n"
+    "try:\n"
+    "    with open('.factory/archive/experiments/math-prove-verdict.json') as f:\n"
+    "        data = json.load(f)\n"
+    "except Exception:\n"
+    "    data = None\n"
+    "if isinstance(data, dict) and 'passed' in data:\n"
+    "    if data['passed']:\n"
+    "        print('pass: proof verified')\n"
+    "    else:\n"
+    "        v = data.get('violations') or []\n"
+    "        msg = '; '.join(str(x) for x in v) or 'verification rejected the proof'\n"
+    "        print('reloop: ' + msg.replace(chr(10), ' ')[:300])\n"
+    "else:\n"
+    "    print('fail: lean verify produced no parseable result "
+    "(see math-prove-verdict.stderr)')\n"
+)
+
 
 def _trigger(state: ProjectState, context: dict[str, Any]) -> bool:
     return context.get("mode") == "math-prove"
@@ -92,25 +137,31 @@ def workflow() -> Workflow:
         id="gate_verify",
         evaluator_type="fn",
         evaluator_command=(
+            "mkdir -p {project_path}/.factory/archive/experiments && "
+            "cd {project_path} && "
             "factory lean verify FactoryMath.Target factory_target "
-            "--project {project_path}/lean "
-            "--source {project_path}/lean/FactoryMath/Target.lean "
-            "--json"
+            "--project lean --source lean/FactoryMath/Target.lean --json "
+            "> .factory/archive/experiments/math-prove-verdict.json "
+            "2> .factory/archive/experiments/math-prove-verdict.stderr ; "
+            'python3 -c "\n' + _VERIFY_CLASSIFY_PY + '"'
         ),
         gate_prompt="",
         reads={"lean/FactoryMath/Target.lean"},
+        writes={".factory/archive/experiments/math-prove-verdict.json"},
     )
 
     nodes["archive"] = FnNode(
         id="archive",
         command=(
-            "mkdir -p {project_path}/.factory/archive/experiments && "
-            "factory lean verify FactoryMath.Target factory_target "
-            "--project {project_path}/lean "
-            "--source {project_path}/lean/FactoryMath/Target.lean --json "
-            "> {project_path}/.factory/archive/experiments/math-prove-verdict.json"
+            # gate_verify already ran `lake build` plus 2-3 Lean invocations and
+            # wrote the verdict JSON to the canonical path above — recomputing it
+            # here would re-pay that cost for no new information. This step only
+            # confirms the artifact landed where the rest of the system expects it.
+            "test -s {project_path}/.factory/archive/experiments/math-prove-verdict.json "
+            "&& echo 'math-prove verdict archived: "
+            ".factory/archive/experiments/math-prove-verdict.json'"
         ),
-        writes={".factory/archive/experiments/math-prove-verdict.json"},
+        reads={".factory/archive/experiments/math-prove-verdict.json"},
     )
 
     edges = [
