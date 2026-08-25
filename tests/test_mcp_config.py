@@ -15,22 +15,22 @@ class TestSplitToolNames:
         assert allowed == ["Read", "Bash"]
 
     def test_mcp_tool_yields_server_name(self) -> None:
-        servers, allowed = split_tool_names(["mcp__lean-lsp__lean_goal"])
-        assert servers == {"lean-lsp"}
-        assert allowed == ["mcp__lean-lsp__lean_goal"]
+        servers, allowed = split_tool_names(["mcp__search-server__query"])
+        assert servers == {"search-server"}
+        assert allowed == ["mcp__search-server__query"]
 
     def test_multiple_tools_one_server_dedupes(self) -> None:
         servers, _ = split_tool_names(
-            ["mcp__lean-lsp__lean_goal", "mcp__lean-lsp__lean_build"]
+            ["mcp__search-server__query", "mcp__search-server__index"]
         )
-        assert servers == {"lean-lsp"}
+        assert servers == {"search-server"}
 
     def test_mixed_builtin_and_mcp(self) -> None:
         servers, allowed = split_tool_names(
-            ["Read", "mcp__lean-lsp__lean_goal", "mcp__other__thing"]
+            ["Read", "mcp__search-server__query", "mcp__other__thing"]
         )
-        assert servers == {"lean-lsp", "other"}
-        assert allowed == ["Read", "mcp__lean-lsp__lean_goal", "mcp__other__thing"]
+        assert servers == {"search-server", "other"}
+        assert allowed == ["Read", "mcp__search-server__query", "mcp__other__thing"]
 
     def test_malformed_mcp_name_treated_as_builtin(self) -> None:
         """`mcp__` with no server segment is not a valid MCP tool name."""
@@ -41,14 +41,14 @@ class TestSplitToolNames:
 
 class TestSelectServers:
     def test_selects_only_requested(self) -> None:
-        available = {"lean-lsp": {"command": "uvx"}, "unused": {"command": "x"}}
-        got = select_servers(["mcp__lean-lsp__lean_goal"], available)
-        assert got == {"lean-lsp": {"command": "uvx"}}
+        available = {"search-server": {"command": "uvx"}, "unused": {"command": "x"}}
+        got = select_servers(["mcp__search-server__query"], available)
+        assert got == {"search-server": {"command": "uvx"}}
 
     def test_missing_server_is_ignored(self) -> None:
-        got = select_servers(["mcp__absent__tool"], {"lean-lsp": {"command": "uvx"}})
+        got = select_servers(["mcp__absent__tool"], {"search-server": {"command": "uvx"}})
         assert got == {}
 
     def test_no_mcp_tools_yields_empty(self) -> None:
-        got = select_servers(["Read"], {"lean-lsp": {"command": "uvx"}})
+        got = select_servers(["Read"], {"search-server": {"command": "uvx"}})
         assert got == {}
