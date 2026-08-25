@@ -130,6 +130,17 @@ def workflow() -> Workflow:
         tools=_LEAN_PROVE_TOOLS,
         reads={".factory/reviews/librarian-latest.md"},
         writes={"lean/FactoryMath/Target.lean"},
+        # This has NO effect on a headless run, and the 3 below is right only
+        # by coincidence. WorkflowExecutor._execute_gate bounds RELOOP by
+        # `verdict.max_iterations`, and the verdict comes from
+        # _parse_fn_verdict, which calls `Verdict.reloop(target, feedback)`
+        # without a max — so the real bound is always Verdict's own default,
+        # which happens to also be 3. Setting this to 1 would silently change
+        # nothing. AgentNode.max_iterations is read in exactly one place:
+        # skill_export._resolve_max_iterations, which renders it into the
+        # interactive SKILL.md for the CEO to follow by hand. So it is worth
+        # stating — it is the documented iteration budget — but the headless
+        # executor is not the thing enforcing it.
         max_iterations=3,
     )
 

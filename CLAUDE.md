@@ -102,6 +102,23 @@ Eight specialist Claude Code subprocesses spawned by the CEO via `factory agent 
 
 **Roles:** Researcher (observe), Strategist (hypothesize and refine ideas), Builder (implement), QA (health check + code review + adversarial QA), Archivist (record), Refiner (scope refinements), Failure Analyst (research mode), CEO (orchestrate).
 
+**Formal-mathematics roles** (`AgentRole.LIBRARIAN` / `ARCHITECT` / `PROVER` / `AUDITOR`, prompts in `factory/agents/prompts/`): Librarian (prior-art and Mathlib premise search), Architect (decompose a theorem into lemmas), Prover (close a goal in Lean 4), Auditor (review a proof for statement fidelity). Registered in `DEFAULT_AGENT_POOL` in `factory/workflow/primitives.py`.
+
+An `AgentNode`'s `tools` list is **not** a capability restriction. It selects which MCP servers get mounted (`factory/mcp_config.py` + `--strict-mcp-config`), which is enforced and server-granular; built-in tools are unaffected, because `--allowedTools` only pre-approves and the runner passes `--dangerously-skip-permissions`. See `factory/mcp_config.py`'s module docstring before reading a node's `tools` as a boundary.
+
+### Layer 5: Lean 4 formal mathematics (`factory/lean/`)
+
+- `env.py` — `LeanEnv`, the single place that runs Lean **on source**: `run_lean` (`lake env lean`, `cwd` = project root, which is what makes imports resolve), `run_snippet` (throwaway harness file), `build_module` (`lake build`). Provisioning is deliberately not here.
+- `verifier.py` — **the trust root.** `verify_declaration` returns a `VerifyResult` only after five checks: name validation before any interpolation into Lean source, `lake build` (so no stale `.olean` answers), an `#print axioms` whitelist of exactly `{propext, Quot.sound, Classical.choice}` scoped to the named declaration, a kernel-side safe-reference probe (catches `unsafe`), a source scan for forbidden modifiers and for `set_option debug.skipKernelTC`, and an optional `expected_type` check reported via `checked_type`. Read its module docstring for what a PASSED result does *not* establish.
+- `checker.py` — `lake env lean --json` diagnostics for one file.
+- `setup.py` — pinned bootstrap: `LEAN_TOOLCHAIN` / `MATHLIB_REV` are commit-pinned because changing them invalidates every cross-experiment comparison. Shells out to `lake` directly.
+- CLI: `factory lean check|verify|setup` (`factory/cli/lean.py`), grouped under Validation & Recovery.
+- Corpus: `tests/lean/fixtures/*.lean` holds proofs that must be **rejected** (sorry, `native_decide`, custom axiom, `unsafe`, `partial`, `@[implemented_by]`, `debug.skipKernelTC`). Exercised by `@pytest.mark.slow` tests against a real toolchain via the session-scoped `lean_project` fixture, which skips when `lake` is absent — so CI does not run them and every check needs a fast test too.
+
+### Contributed workflows (`factory/workflow/contributed/`)
+
+Workflows that ship with the factory but are not part of the ten core modes. `math_prove/` is the Phase 0 deliverable: `librarian → prover → gate_verify → archive`, with RELOOP from the gate back to the prover. The gate is a **`GateNode` with `evaluator_type="fn"`, not an agent** — it shells out to `factory lean verify`, so the prover cannot grade its own proof. Registered by `register_all()` in `factory/workflow/definitions.py`.
+
 ### Key data flow
 
 1. **State detection** (`factory/state.py`): Checks git, `.factory/config.json`, and `eval_profile.json` to determine one of 5 `ProjectState` enum values
@@ -276,6 +293,13 @@ factory backlog-remove /path "item text"        # Remove a completed backlog ite
 # Adversarial eval loops
 factory adversarial-state /path/to/project           # Inspect adversarial loop state
 factory adversarial-state /path/to/project --reset   # Reset to defaults
+
+# Lean 4 — provisioning, diagnostics, and the proof trust root
+factory lean setup /path/to/project                  # Pinned Lean + Mathlib bootstrap (writes .factory/mcp.json)
+factory lean check path/to/File.lean --json          # Compile one file, report diagnostics
+factory lean verify FactoryMath.Target factory_target \
+  --project lean --source lean/FactoryMath/Target.lean --expected-type '1 + 1 = 2' --json
+factory workflow run math-prove --project /path      # The single-theorem proving pipeline
 
 # Outer loop — evolutionary workflow search
 factory outer-loop calibrate /path --benchmark featurebench --budget 50 --population-size 4

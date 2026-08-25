@@ -17,6 +17,20 @@ librarian ──► prover ──► gate_verify ──PROCEED──► archive
 | `gate_verify` | GateNode(**fn**) | 调 `factory lean verify`——确定性，agent 无法绕过 |
 | `archive` | FnNode | 落盘验证结论 |
 
+## 工具边界：声明意图，不是强制隔离
+
+`librarian` 的 `tools` 只列了检索类工具，`prover` 才列了 `Edit`/`Bash`。**这个不对称
+是一份意图声明，不是运行时强制的能力限制。**
+
+真正被强制的只有一件事：`--strict-mcp-config` 保证只有节点点名的 MCP server 会被挂载，
+所以 librarian 拿不到别的 server。但粒度是 **server 级**——点名 `lean-lsp` 的任何一个
+工具，整个 `lean-lsp` server 都会挂上，包括里面写文件、跑构建的工具。而内置工具
+（`Bash`/`Edit`/`Write`）完全不受 `tools` 约束：`--allowedTools` 是"免确认"白名单而不是
+能力裁剪，况且 runner 一律带 `--dangerously-skip-permissions`。
+
+所以 librarian 事实上能改文件、能跑命令。约束它不去改的是 prompt，不是运行时。
+细节见 `factory/mcp_config.py` 的模块 docstring。
+
 ## 为什么 gate 必须是 fn 而不是 agent
 
 因为 prover 不能给自己的证明打分。`factory lean verify` 检查五条：无 sorry、
