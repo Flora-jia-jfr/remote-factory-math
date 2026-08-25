@@ -1559,14 +1559,43 @@ Expected: PASS（11 项全绿）。`test_toolchain_is_the_measured_one` 与 `tes
 
 ```python
 @pytest.fixture(scope="session")
-def lean_project(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def lean_project() -> Path:
     """A provisioned Lean project for @pytest.mark.slow tests.
 
-    Session-scoped: `lake exe cache get` is minutes, not seconds.
-    """
-    from factory.lean.setup import setup_lean_project
+    NOT under tmp_path. A mathlib checkout is ~7.6 GB across ~140k files and
+    there is no shared mathlib cache on disk — the bytes live inside each
+    project's own `.lake`. Provisioning into a per-session temp directory
+    would re-download 6.5 GB every time the slow tests run.
 
-    base = tmp_path_factory.mktemp("lean_project")
+    So the project lives at a stable path keyed by the pinned mathlib
+    revision: provisioned once, reused forever, and automatically distinct
+    when MATHLIB_REV changes. Set FACTORY_LEAN_TEST_ROOT to point CI or a
+    developer at a prebuilt one.
+    """
+    import tempfile
+
+    from factory.lean.setup import MATHLIB_REV, setup_lean_project
+
+    # `os` and `Path` are already imported at the top of conftest.py;
+    # `tempfile` is not, hence the local import above.
+
+    override = os.environ.get("FACTORY_LEAN_TEST_ROOT")
+    if override:
+        root = Path(override).expanduser().resolve()
+        if not (root / "lakefile.toml").is_file():
+            pytest.skip(f"FACTORY_LEAN_TEST_ROOT={root} is not a Lake project")
+        return root
+
+    base = Path(
+        os.environ.get("FACTORY_LEAN_CACHE_DIR")
+        or Path(tempfile.gettempdir()) / "factory-lean-test"
+    ) / MATHLIB_REV[:12]
+
+    lean_root = base / "lean"
+    if (lean_root / ".lake" / "packages" / "mathlib").is_dir():
+        return lean_root
+
+    base.mkdir(parents=True, exist_ok=True)
     return setup_lean_project(base, run_cache=True)
 ```
 
