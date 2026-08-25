@@ -257,6 +257,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_archive_parsers(sub)
     add_self_evolution_parsers(sub)
     add_configuration_parsers(sub)
+
+    from factory.cli.lean import add_lean_parser
+
+    add_lean_parser(sub)
+
     add_validation_recovery_parsers(sub)
     add_entry_point_parsers(sub)
 
@@ -440,6 +445,7 @@ def main(argv: list[str] | None = None) -> int:
             "factory.cli.outer_loop", fromlist=["cmd_outer_loop"]
         ).cmd_outer_loop(a),
         "mempalace": _cli.cmd_mempalace,
+        "lean": _cli.cmd_lean,
         "graph": lambda a: {
             "extract": _cli.cmd_graph_extract,
             "update": _cli.cmd_graph_update,
