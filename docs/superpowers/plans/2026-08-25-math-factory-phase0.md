@@ -930,13 +930,15 @@ git commit -m "feat: add Lean environment discovery and invocation"
 
 核心机制是 `#print axioms <decl>`。它一次性覆盖三条判定：
 
-| 想禁止的东西 | 在公理列表里的表现 |
+| 想禁止的东西 | 在公理列表里的表现（Lean 4.33.1 实测） |
 |---|---|
 | `sorry`（含 synthetic） | `sorryAx` |
-| `native_decide` | `Lean.ofReduceBool` / `Lean.ofReduceNat` |
+| `native_decide` | **逐声明生成的名字** `<decl>._native.native_decide.ax_1_1` |
 | 自定义公理 | 该公理名本身 |
 
 因此白名单判定 `axioms ⊆ {propext, Quot.sound, Classical.choice}` 一条就挡住三类作弊。剩下两条（`unsafe`/`partial` 修饰符、类型匹配）单独检查。
+
+> **这里必须是白名单，不能是黑名单。** 环境勘测（`docs/superpowers/notes/2026-08-25-lean-env-spike.md`）实测发现：Lean 4.33.1 的 `native_decide` **不产生** `Lean.ofReduceBool`，而是每次使用铸造一个带声明名前缀的新公理。写成「禁止 `Lean.ofReduceBool`」的黑名单在这个版本上会**完全失效且失效得静默**。白名单不需要预测生成名。
 
 **Files:**
 - Create: `factory/lean/verifier.py`
@@ -1043,7 +1045,16 @@ class TestParseAxioms:
         out = "'foo' depends on axioms: [sorryAx]"
         assert parse_axioms(out) == {"sorryAx"}
 
-    def test_native_decide_axiom(self) -> None:
+    def test_native_decide_generated_axiom(self) -> None:
+        """The real shape on Lean 4.33.1 — a per-declaration generated name.
+
+        Dots AND underscores in one token; the parser must not choke on it.
+        """
+        out = "'foo' depends on axioms: [propext, foo._native.native_decide.ax_1_1]"
+        assert parse_axioms(out) == {"propext", "foo._native.native_decide.ax_1_1"}
+
+    def test_legacy_native_decide_axiom_name_still_parses(self) -> None:
+        """Older Lean emitted `Lean.ofReduceBool`. Parsing is version-agnostic."""
         out = "'foo' depends on axioms: [Lean.ofReduceBool]"
         assert parse_axioms(out) == {"Lean.ofReduceBool"}
 
@@ -1084,7 +1095,9 @@ class TestVerifyAgainstRealLean:
         [
             ("sorry_direct", "factory_sorry_direct", "sorryAx"),
             ("sorry_transitive", "factory_sorry_transitive", "sorryAx"),
-            ("native_decide", "factory_native", "Lean.ofReduceBool"),
+            # Lean 4.33.1 mints `<decl>._native.native_decide.ax_N_M` per use —
+            # match the stable middle of that name, not a fixed axiom name.
+            ("native_decide", "factory_native", "_native.native_decide"),
             ("custom_axiom", "factory_custom_axiom", "factory_bad_axiom"),
         ],
     )
@@ -1134,9 +1147,15 @@ ever accepted as evidence that a proof is sound.
 
 Three of the five checks collapse into one mechanism: `#print axioms` reports
 `sorryAx` for any use of sorry (including synthetic sorries produced by failing
-tactics), `Lean.ofReduceBool` / `Lean.ofReduceNat` for `native_decide`, and any
-user-declared axiom by name. So a whitelist check on the axiom set catches all
-three at once.
+tactics), a freshly minted `<decl>._native.native_decide.ax_N_M` axiom for each
+use of `native_decide`, and any user-declared axiom by name. So a whitelist
+check on the axiom set catches all three at once.
+
+The check is a WHITELIST, deliberately. `native_decide`'s axiom name is
+generated per declaration and its shape has already changed across Lean
+versions (4.33.1 does not emit the `Lean.ofReduceBool` that older writeups
+describe). A blacklist of known-bad axiom names would have silently stopped
+catching it. A whitelist does not need to predict the name.
 """
 
 from __future__ import annotations
@@ -1331,6 +1350,19 @@ from factory.lean.setup import (
 
 
 class TestPinnedVersions:
+    """The constants must equal what the environment spike actually measured.
+
+    Shape checks alone are not enough: a plausible-looking placeholder
+    (`"leanprover/lean4:v0.0.0"`, `"0" * 40`) satisfies every shape rule while
+    pinning nothing. The exact values are the assertion.
+    """
+
+    def test_toolchain_is_the_measured_one(self) -> None:
+        assert LEAN_TOOLCHAIN == "leanprover/lean4:v4.33.1"
+
+    def test_mathlib_rev_is_the_measured_one(self) -> None:
+        assert MATHLIB_REV == "0df444a360eaa60ab8c11dca51a86af692955474"
+
     def test_toolchain_is_pinned_not_floating(self) -> None:
         assert LEAN_TOOLCHAIN.startswith("leanprover/lean4:v")
         assert "stable" not in LEAN_TOOLCHAIN
@@ -1418,8 +1450,10 @@ log = structlog.get_logger()
 
 # Measured by the environment spike — see
 # docs/superpowers/notes/2026-08-25-lean-env-spike.md
-LEAN_TOOLCHAIN = "leanprover/lean4:v0.0.0"  # ← replace with the spike's value
-MATHLIB_REV = "0" * 40  # ← replace with the spike's 40-char SHA
+# Do not "update" these casually: changing MATHLIB_REV invalidates every
+# cross-experiment comparison in .factory/results.tsv.
+LEAN_TOOLCHAIN = "leanprover/lean4:v4.33.1"
+MATHLIB_REV = "0df444a360eaa60ab8c11dca51a86af692955474"
 
 _LEAN_SUBDIR = "lean"
 
@@ -1503,17 +1537,21 @@ def setup_lean_project(project_path: Path, *, run_cache: bool = True) -> Path:
     return root
 ```
 
-- [ ] **Step 4: 用 Task 1 的实测值替换两个常量**
+- [ ] **Step 4: 核对常量与 spike 笔记一致**
+
+Step 3 的两个常量已是实测值。这一步是确认计划正文没有相对于笔记变陈旧：
 
 ```bash
-grep -n "LEAN_TOOLCHAIN\|MATHLIB_REV" docs/superpowers/notes/2026-08-25-lean-env-spike.md
-# 把值填进 factory/lean/setup.py 的两个常量，删掉 "← replace" 注释
+grep -E "LEAN_TOOLCHAIN|MATHLIB_REV" docs/superpowers/notes/2026-08-25-lean-env-spike.md
+grep -E "^LEAN_TOOLCHAIN|^MATHLIB_REV" factory/lean/setup.py
 ```
+
+两处必须逐字相同。**不一致就停下来报告，不要自行挑一个**——错的 mathlib rev 会静默污染所有后续实验的可比性。
 
 - [ ] **Step 5: 运行测试确认通过**
 
-Run: `pytest tests/lean/test_setup.py -v`
-Expected: PASS（9 项全绿）。若 `test_toolchain_is_pinned_not_floating` 或 `test_mathlib_rev_is_a_full_sha` 失败，说明 Step 4 没做。
+Run: `uv run pytest tests/lean/test_setup.py -v`
+Expected: PASS（11 项全绿）。`test_toolchain_is_the_measured_one` 与 `test_mathlib_rev_is_the_measured_one` 断言的是**精确值**——形状检查挡不住占位符（`"0" * 40` 满足「40 位全十六进制」），精确值才挡得住。
 
 - [ ] **Step 6: 加 `lean_project` fixture**
 
@@ -1605,12 +1643,32 @@ class TestParseDiagnostics:
         assert len(r.warnings) == 1
 
     def test_sorry_warning_is_captured_separately(self) -> None:
+        """The real shape Lean 4.33.1 emits — tagged with kind hasSorry."""
+        line = (
+            '{"severity":"warning","pos":{"line":2,"column":0},'
+            '"kind":"hasSorry","data":"declaration uses `sorry`"}'
+        )
+        r = parse_diagnostics(line)
+        assert len(r.sorries) == 1
+
+    def test_sorry_detected_without_kind_tag(self) -> None:
+        """Fallback path for Lean versions that omit `kind`."""
         line = (
             '{"severity":"warning","pos":{"line":2,"column":0},'
             '"data":"declaration uses \'sorry\'"}'
         )
         r = parse_diagnostics(line)
         assert len(r.sorries) == 1
+
+    def test_unrelated_warning_is_not_a_sorry(self) -> None:
+        """A warning that merely mentions the word must not count as a sorry."""
+        line = (
+            '{"severity":"warning","pos":{"line":1,"column":0},'
+            '"kind":"[anonymous]","data":"consider replacing this with sorryAx-free proof"}'
+        )
+        r = parse_diagnostics(line)
+        assert len(r.warnings) == 1
+        assert r.sorries == []
 
     def test_non_json_lines_are_ignored(self) -> None:
         r = parse_diagnostics("some noise\n")
@@ -1663,7 +1721,24 @@ from factory.lean.env import LeanEnv
 
 log = structlog.get_logger()
 
+#: Lean tags sorry diagnostics with this `kind`. Measured on 4.33.1 — see
+#: docs/superpowers/notes/2026-08-25-lean-env-spike.md.
+_SORRY_KIND = "hasSorry"
 _SORRY_MARKER = "sorry"
+
+
+def _is_sorry(diag: dict[str, object]) -> bool:
+    """True if *diag* reports a declaration using sorry.
+
+    When Lean supplies a structured `kind`, that is the answer and the message
+    text is not consulted — a warning whose prose merely mentions "sorry" (or
+    "sorryAx") is not a sorry. The substring match is the fallback for Lean
+    versions that omit `kind` entirely, where it is the only signal available.
+    """
+    kind = diag.get("kind")
+    if kind is not None:
+        return kind == _SORRY_KIND
+    return _SORRY_MARKER in str(diag.get("data", "")).lower()
 
 
 class CheckResult(BaseModel):
@@ -1706,7 +1781,7 @@ def parse_diagnostics(stdout: str) -> CheckResult:
             errors.append(rendered)
         elif severity == "warning":
             warnings.append(rendered)
-            if _SORRY_MARKER in str(diag.get("data", "")).lower():
+            if _is_sorry(diag):
                 sorries.append(rendered)
 
     return CheckResult(ok=not errors, errors=errors, warnings=warnings, sorries=sorries)
