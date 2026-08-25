@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from factory.lean.setup import (
     LEAN_TOOLCHAIN,
     MATHLIB_REV,
@@ -110,3 +112,53 @@ class TestPendingFixtureImportsDedup:
         missing = _pending_fixture_imports(index.read_text(), ["sorry_direct"])
 
         assert missing == []
+
+
+class TestInstallLeanFixturesBuildFailure:
+    """A broken fixture corpus must FAIL the run, not vanish via skip.
+
+    `_install_lean_fixtures` used to call `pytest.skip(...)` when its `lake build` step
+    returned non-zero. That is the right answer to "this machine has no Lean" — but by the
+    time this function runs, `lean_project` has already confirmed `lake` is on PATH and
+    provisioning succeeded, so a non-zero exit here means the corpus itself won't compile.
+    Skipping in that case removes every slow trust-root test that depends on the corpus
+    from the run while pytest still reports green — indistinguishable from "everything is
+    fine" for the one thing those tests exist to check. It must fail loudly instead.
+
+    `subprocess.run` is stubbed so this never provisions or builds anything real.
+
+    Deliberately does NOT use `pytest.raises(pytest.fail.Exception)`: that would let a
+    regression back to `pytest.skip` pass silently too, since an uncaught `Skipped`
+    escaping the `with` block just marks *this* test SKIPPED rather than failing it —
+    exactly the disappearing-test failure mode this test exists to catch. Catching both
+    outcome exceptions and asserting on which one fired makes a skip a hard assertion
+    failure here instead.
+    """
+
+    def test_build_failure_fails_not_skips(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import subprocess
+
+        from tests.conftest import _install_lean_fixtures
+
+        def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            assert cmd == ["lake", "build"]
+            return subprocess.CompletedProcess(
+                cmd, returncode=1, stdout="", stderr="error: unknown identifier 'factory_honest'"
+            )
+
+        monkeypatch.setattr(subprocess, "run", _fake_run)
+
+        outcome = "returned normally"
+        try:
+            _install_lean_fixtures(tmp_path)
+        except pytest.fail.Exception:
+            outcome = "failed"
+        except pytest.skip.Exception:
+            outcome = "skipped"
+
+        assert outcome == "failed", (
+            f"_install_lean_fixtures must FAIL on a broken corpus, not skip or pass "
+            f"silently; got: {outcome}"
+        )

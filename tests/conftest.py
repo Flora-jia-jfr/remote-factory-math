@@ -169,18 +169,25 @@ def lean_project() -> Path:
 
     `pytest -v` — the command CLAUDE.md documents as "Full suite" — collects and
     runs this fixture's tests too; there is no default `-m 'not slow'`
-    deselection. So a missing `lake`/elan toolchain, or a `lake` that is present
-    but fails (no network, broken cache), must produce a SKIP rather than an
-    ERROR: that is the difference between a harmless zero exit and broken CI on
-    a machine that simply has no Lean installed.
+    deselection. So a missing `lake`/elan toolchain, or `setup_lean_project`
+    failing to provision (no network, broken cache, a hung `lake` step) must
+    produce a SKIP rather than an ERROR: that is the difference between a
+    harmless zero exit and broken CI on a machine that simply has no Lean
+    installed. These are environment problems, not statements about the code
+    under test.
+
+    That distinction stops here, though: once provisioning has succeeded,
+    `_install_lean_fixtures` installing and building the corpus is a different
+    kind of failure (see its docstring) and does NOT skip.
     """
     import shutil
+    import subprocess
     import tempfile
 
     from factory.lean.setup import MATHLIB_REV, setup_lean_project
 
     # `os` and `Path` are already imported at the top of conftest.py;
-    # `shutil` and `tempfile` are not, hence the local imports above.
+    # `shutil`, `subprocess`, and `tempfile` are not, hence the local imports above.
 
     if shutil.which("lake") is None:
         pytest.skip("`lake` not found on PATH — install elan/Lean to run Lean-backed tests")
@@ -203,7 +210,11 @@ def lean_project() -> Path:
         base.mkdir(parents=True, exist_ok=True)
         try:
             lean_root = setup_lean_project(base, run_cache=True)
-        except (RuntimeError, OSError) as exc:
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            # TimeoutExpired is not an OSError subclass — a `lake` step that hangs
+            # (a stalled network is the realistic case) needs its own arm here, or it
+            # would surface as an ERROR after burning its full per-step timeout instead
+            # of the SKIP every other provisioning failure gets.
             pytest.skip(f"Lean project provisioning failed: {exc}")
 
     _install_lean_fixtures(lean_root)
@@ -249,6 +260,18 @@ def _install_lean_fixtures(lean_root: Path) -> None:
 
     The resulting project reports sorry warnings on every build. That is
     correct: its purpose is to hold proofs that must be rejected.
+
+    A failed `lake build` here is NOT skipped, unlike `lean_project`'s own
+    provisioning failures. By the time this function runs, `lake` is on PATH and
+    `setup_lean_project` already succeeded — Lean is present and working. A
+    corpus that will not compile at that point is a real defect in the
+    repository, not an environment problem, and skipping would make every slow
+    trust-root test that depends on this corpus vanish from the run while
+    pytest still reports green: the one thing those tests exist to answer
+    (does the verifier still reject cheating proofs?) becomes indistinguishable
+    from "everything is fine". So this fails loudly instead, with the build
+    output attached rather than a bare "build failed" that sends the next
+    reader back to reproduce it by hand.
     """
     import shutil
     import subprocess
@@ -274,4 +297,9 @@ def _install_lean_fixtures(lean_root: Path) -> None:
         ["lake", "build"], cwd=lean_root, capture_output=True, text=True, timeout=1800
     )
     if proc.returncode != 0:
-        pytest.skip(f"lake build failed in the test project: {proc.stderr.strip()[:400]}")
+        pytest.fail(
+            f"lake build failed for the fixture corpus in {lean_root} — this is a defect "
+            "in the corpus, not an environment problem, so the run does not skip it:\n"
+            f"--- stdout ---\n{proc.stdout.strip()}\n"
+            f"--- stderr ---\n{proc.stderr.strip()}"
+        )
