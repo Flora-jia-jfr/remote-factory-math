@@ -34,6 +34,11 @@ Three things the axiom set does NOT cover, each measured on Lean 4.33.1:
   parsing any source text. (`noncomputable` is load-bearing: a plain
   `example := @decl` fails on legitimate noncomputable declarations, which are
   everywhere in mathlib.)
+
+The remaining modifier check — `partial` and `@[implemented_by` — is a
+best-effort textual scan that unusual-but-legal formatting can evade. Neither
+modifier can reach the kernel, so nothing sound rests on it; see
+`_check_modifiers` for the limits and the reasoning.
 """
 
 from __future__ import annotations
@@ -135,18 +140,41 @@ def _detail(stdout: str, stderr: str, limit: int = 400) -> str:
 
 
 def _check_modifiers(source: str, decl: str) -> list[str]:
-    """Flag forbidden declaration modifiers on *decl* in *source*.
+    """Flag forbidden declaration modifiers on *decl* in *source*. BEST EFFORT.
 
-    Lean's declaration modifiers sit before the `def`/`theorem` keyword and the
-    grammar allows a newline between them, which is the position `@[simp]`
-    occupies throughout mathlib. So the scan covers the line naming *decl* plus
-    any immediately preceding lines that are nothing but modifiers.
+    This is a textual scan, not a parse, and it is not a security boundary. It
+    covers the line naming *decl* plus any immediately preceding lines that are
+    nothing but modifiers, because Lean's declaration modifiers sit before the
+    `def`/`theorem` keyword and the grammar allows a newline between them.
 
-    It deliberately does not scan the whole file: `partial` is a substring of
-    `partialOrder`, which appears all over mathlib, so a file-wide substring
-    scan would reject almost every real proof. For `unsafe` — the only one of
-    these that can actually produce an unsound proof — the kernel-side harness
-    in `verify_declaration` is the primary defence and this is a second layer.
+    Known, accepted limits — all of these are legal Lean:
+
+    * a blank line between an attribute and its declaration evades it
+      (`@[implemented_by fast]`, blank, `def myfn ...`)
+    * so does a break between the modifier and the name (`unsafe def`, newline,
+      `  myfn : ...`)
+    * it matches substrings, so a line mentioning a modifier word near an
+      unrelated name can produce a false positive
+    * it can report the same modifier twice
+
+    Nothing sound rests on it being complete:
+
+    * `unsafe` is the only one of the three that can produce an unsound proof
+      (`unsafe def x : False := x` compiles, and depends on no axioms). It is
+      caught kernel-side by check 3 in `verify_declaration`, which reads no
+      source text and so has none of the limits above. This function is a
+      second layer for it, not the defence.
+    * `partial` cannot reach the kernel: Lean rejects `partial theorem`
+      outright as "a code generation directive", and `partial def` requires an
+      inhabited type, so it cannot inhabit a false Prop.
+    * `@[implemented_by` swaps the compiled implementation, not the kernel
+      term. The only route from there to a proof is `native_decide`, which the
+      axiom whitelist catches by name.
+
+    So the value here is that the modifier is named in the verdict. Do not
+    chase completeness: that road ends at reimplementing Lean's parser, and its
+    usual first step — scanning the whole file — is worse than useless, because
+    `partial` is a substring of `partialOrder` and would reject most of mathlib.
     """
     violations: list[str] = []
     lines = source.splitlines()
@@ -184,7 +212,11 @@ def verify_declaration(
          *decl*, and that report lists only whitelisted axioms — this covers
          sorry, native_decide and user axioms in one check
       3. *decl* is referenceable from safe code, which rules out `unsafe`
-      4. the declaration carries no forbidden modifier in its source header
+         kernel-side, reading no source text
+      4. a BEST-EFFORT textual scan finds no forbidden modifier in the
+         declaration's source header. Unusual-but-legal formatting evades this
+         one — see `_check_modifiers` for what it does and does not catch, and
+         for why nothing sound depends on it
       5. if *expected_type* is given, the declaration inhabits it
 
     Only 5 is optional, and its absence is reported in `checked_type` rather

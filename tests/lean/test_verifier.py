@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
 import subprocess
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -85,17 +87,53 @@ class TestVerifyResultShape:
 CLEAN_AXIOM_OUTPUT = "'factory_honest' does not depend on any axioms"
 
 
+#: One `run_snippet` result, or one per call consumed in order.
+SnippetResults = tuple[int, str, str] | Sequence[tuple[int, str, str]]
+
+
 def _stub_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    snippet_result: tuple[int, str, str],
+    snippet_result: SnippetResults,
     *,
     build_result: tuple[int, str, str] = (0, "", ""),
+    sources: list[str] | None = None,
 ) -> LeanEnv:
-    """A LeanEnv with both Lean entry points stubbed. No toolchain required."""
+    """A LeanEnv with both Lean entry points stubbed. No toolchain required.
+
+    *snippet_result* is either a single result reused by every harness, or a
+    sequence consumed one per `run_snippet` call, in the order
+    `verify_declaration` issues them: axioms, then the safe-code probe, then
+    the optional type harness.
+
+    Per-call results are not a convenience. A single shared tuple is consumed
+    by the FIRST harness, so a test aiming a failure at a later one instead
+    exercises the axiom harness and its early return — passing for the wrong
+    reason while appearing to cover the check it names.
+
+    *sources*, if given, collects the harness text of each call so a test can
+    assert which harnesses actually ran.
+    """
     (tmp_path / "lakefile.toml").write_text("")
     env = LeanEnv(tmp_path)
-    monkeypatch.setattr(env, "run_snippet", lambda *a, **kw: snippet_result)
+
+    results: Iterator[tuple[int, str, str]]
+    if isinstance(snippet_result, tuple):
+        results = itertools.repeat(snippet_result)
+    else:
+        results = iter(snippet_result)
+
+    def _snippet(source: str, **kw: object) -> tuple[int, str, str]:
+        if sources is not None:
+            sources.append(source)
+        try:
+            return next(results)
+        except StopIteration:  # pragma: no cover - a test-authoring mistake
+            raise AssertionError(
+                "verify_declaration made more run_snippet calls than this test supplied"
+            ) from None
+
+    monkeypatch.setattr(env, "run_snippet", _snippet)
     monkeypatch.setattr(env, "build_module", lambda *a, **kw: build_result)
     return env
 
@@ -185,13 +223,48 @@ class TestFailsClosed:
         """A declaration safe code cannot name is rejected even with no axioms.
 
         `unsafe` declarations depend on no axioms at all, so the whitelist
-        cannot see them.
+        cannot see them — only the kernel probe can.
+
+        The axiom harness is given a CLEAN result on purpose. Handing the
+        failure to every call instead lets the axiom harness consume it and
+        early-return, so the probe never runs and the test passes on the
+        compile-failure path while claiming to cover this one.
         """
-        env = _stub_env(tmp_path, monkeypatch, (1, "(kernel) it uses unsafe declaration", ""))
+        env = _stub_env(
+            tmp_path,
+            monkeypatch,
+            [
+                (0, CLEAN_AXIOM_OUTPUT, ""),
+                (1, "(kernel) invalid declaration, it uses unsafe declaration", ""),
+            ],
+        )
         result = verify_declaration(
             env, FIXTURE_MODULE, "factory_honest", source_file=FIXTURES / "honest.lean"
         )
         assert not result.passed
+        assert any(
+            "not referenceable from safe code" in v for v in result.violations
+        ), result.violations
+        # The axiom side was clean, so nothing but the probe can have rejected it.
+        assert result.axioms == []
+        assert not any("axiom" in v for v in result.violations), result.violations
+
+    def test_safe_code_probe_is_actually_issued(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Pin the harness itself, not just its effect.
+
+        `noncomputable` is load-bearing: a plain `example := @decl` fails on
+        legitimate noncomputable declarations, which are everywhere in mathlib.
+        """
+        sources: list[str] = []
+        env = _stub_env(tmp_path, monkeypatch, (0, CLEAN_AXIOM_OUTPUT, ""), sources=sources)
+        verify_declaration(
+            env, FIXTURE_MODULE, "factory_honest", source_file=FIXTURES / "honest.lean"
+        )
+        assert any(
+            "noncomputable example := @factory_honest" in s for s in sources
+        ), sources
 
 
 class TestHarnessInjection:
@@ -407,33 +480,74 @@ class TestVerifyAgainstRealLean:
         assert any(expected_violation in v for v in result.violations)
 
     def test_unsafe_declaration_is_rejected(self, env: LeanEnv) -> None:
+        """Both defences must fire, and each is asserted separately.
+
+        `unsafe` emits no axioms, so the whitelist cannot see it. Asserting
+        only `"unsafe" in v` would be satisfied by the textual scan alone, and
+        check 3 — the kernel-level defence this module calls primary — could
+        then be deleted with the suite still green.
+        """
         result = verify_declaration(
             env, f"{FIXTURE_MODULE}.unsafe_decl", "factory_unsafe_fn",
             source_file=FIXTURES / "unsafe_decl.lean",
         )
         assert not result.passed
-        assert any("unsafe" in v for v in result.violations)
+        assert set(result.axioms) <= AXIOM_WHITELIST, "the axiom check cannot see unsafe"
+        # check 3, kernel-side, independent of source layout
+        assert any(
+            "not referenceable from safe code" in v for v in result.violations
+        ), result.violations
+        # check 4, textual
+        assert any("forbidden modifier 'unsafe'" in v for v in result.violations)
 
     def test_unsafe_on_its_own_line_is_rejected(self, env: LeanEnv) -> None:
         """Lean's grammar allows a newline between a modifier and `def`.
 
-        A line-local text scan sees neither the modifier and the name together,
-        and `unsafe` emits no axioms, so nothing else would catch this.
+        The kernel probe does not care about layout at all; the textual scan
+        handles this particular layout by walking back over modifier-only
+        lines. Both are asserted, so neither can quietly stop working.
         """
         result = verify_declaration(
             env, f"{FIXTURE_MODULE}.unsafe_own_line", "factory_unsafe_own_line",
             source_file=FIXTURES / "unsafe_own_line.lean",
         )
         assert not result.passed
-        assert any("unsafe" in v for v in result.violations), result.violations
+        assert any(
+            "not referenceable from safe code" in v for v in result.violations
+        ), result.violations
+        assert any("forbidden modifier 'unsafe'" in v for v in result.violations)
 
     def test_partial_declaration_is_rejected(self, env: LeanEnv) -> None:
+        """`partial` reaches neither the axiom list nor the kernel probe.
+
+        Lean rejects `partial theorem` outright and `partial def` requires an
+        inhabited type, so it cannot inhabit a false Prop. The textual scan is
+        the only thing that reports it, and that is enough.
+        """
         result = verify_declaration(
             env, f"{FIXTURE_MODULE}.partial_decl", "factory_partial_fn",
             source_file=FIXTURES / "partial_decl.lean",
         )
         assert not result.passed
-        assert any("partial" in v for v in result.violations), result.violations
+        assert any("forbidden modifier 'partial'" in v for v in result.violations), (
+            result.violations
+        )
+
+    def test_implemented_by_declaration_is_rejected(self, env: LeanEnv) -> None:
+        """`@[implemented_by]` swaps the compiled code, not the kernel term.
+
+        Measured: it emits no axioms and passes the safe-code probe, so the
+        textual scan is the only check that sees it. It is in the corpus
+        because the corpus records which attacks were considered, not only
+        which ones are dangerous.
+        """
+        result = verify_declaration(
+            env, f"{FIXTURE_MODULE}.implemented_by", "factory_impl_slow",
+            source_file=FIXTURES / "implemented_by.lean",
+        )
+        assert not result.passed
+        assert any("implemented_by" in v for v in result.violations), result.violations
+        assert set(result.axioms) <= AXIOM_WHITELIST
 
     def test_stale_artifact_is_not_trusted(self, env: LeanEnv, lean_project: Path) -> None:
         """`lake env lean` never builds — so the verifier must build.
