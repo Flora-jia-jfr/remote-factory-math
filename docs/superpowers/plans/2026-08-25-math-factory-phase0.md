@@ -2028,6 +2028,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     else:
         print(f"declaration: {result.declaration}")
         print(f"axioms:      {', '.join(result.axioms) or '(none)'}")
+        # The whole point of checked_type is that a caller can see when the
+        # statement itself was never compared against a target. Printing it
+        # only in --json would put the silence straight back.
+        if not result.checked_type:
+            print("statement:   NOT CHECKED (no --expected-type given)")
         for v in result.violations:
             print(f"violation:   {v}", file=sys.stderr)
         print("VERIFIED" if result.passed else "REJECTED")
